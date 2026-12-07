@@ -252,7 +252,11 @@ def test_second_poll_result_is_archived(tmp_path, monkeypatch, kind, handoff):
         assert sum(row["role"] == "tool" and row["content"] == "sample one" for row in rows) == 1
         added = rows[before_count:]
         decision = engine.get_status()["ingest_reconciliation"]
-        assert "multiset" in decision["reason"]
+        if handoff == "same_id_notice":
+            # The same-ID in-place notice keeps compress()'s cursor: no reconciliation runs.
+            assert decision["reason"] == "same-session in-place compression boundary"
+        else:
+            assert "multiset" in decision["reason"]
         assert any(row["role"] == "assistant" and row["content"] == "second reading" for row in added)
         assert any(row["role"] == "tool" and row["content"] == "sample two" for row in rows)
         assert sum(bool(row["tool_calls"]) for row in added) == 1

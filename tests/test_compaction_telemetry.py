@@ -756,7 +756,7 @@ def test_session_end_overlapping_sibling_telemetry_restores_shared_busy_timeout(
 
         real_ingest = ending._ingest_messages
 
-        def ingest_inside_bounded_flush(messages):
+        def ingest_inside_bounded_flush(messages, *, _on_close_accounted=None):
             if (
                 not session_end_in_bounded_flush.is_set()
                 and _busy_timeout_ms(shared_conn) == engine_module._SESSION_END_BUSY_TIMEOUT_MS
@@ -764,7 +764,7 @@ def test_session_end_overlapping_sibling_telemetry_restores_shared_busy_timeout(
                 session_end_in_bounded_flush.set()
                 telemetry_thread.start()
                 assert telemetry_progressed.wait(timeout=5)
-            return real_ingest(messages)
+            return real_ingest(messages, _on_close_accounted=_on_close_accounted)
 
         monkeypatch.setattr(sqlite_util, "_sqlite_busy_timeout_ms", observe_busy_timeout)
         monkeypatch.setattr(ending, "_ingest_messages", ingest_inside_bounded_flush)

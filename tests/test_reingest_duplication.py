@@ -227,6 +227,34 @@ def test_replay_plus_three_new_messages_persists_exactly_three(tmp_path):
         _close(engine)
 
 
+def test_session_end_multiset_delta_is_stored_but_not_reported_as_a_verified_save(tmp_path):
+    """A session end reports a complete save only for rows it appended or verified.
+
+    After a restart the multiset difference stores only the new tail. The
+    replayed rows it matched were neither appended by this flush nor verified
+    as a stored prefix, so the result must not claim a complete save.
+    """
+    data = _fixture()
+    stored = _copy(data["stored"]) + _copy(data["stored_duplicate"])
+    seeded = _seed(tmp_path, stored)
+
+    new_messages = [
+        {"role": "user", "content": "new tail question"},
+        {"role": "assistant", "content": "new tail answer"},
+        {"role": "user", "content": "new tail follow-up"},
+    ]
+    engine = _replay_engine(tmp_path)
+    try:
+        result = engine.on_session_end(SESSION_ID, _copy(data["replay"]) + _copy(new_messages))
+
+        assert _reconciliation(engine)["reason"] == "persisted multiset delta"
+        assert engine._store.get_session_count(SESSION_ID) == seeded + len(new_messages)
+        assert _contents(engine)[-len(new_messages):] == [m["content"] for m in new_messages]
+        assert (result.ok, result.stage, result.reason) == (False, "raw", "not_verified")
+    finally:
+        _close(engine)
+
+
 # -- f. legitimate repeats --------------------------------------------------
 
 

@@ -3,9 +3,29 @@
 Patches the plugin modules so they can be imported both as a package
 (relative imports during plugin loading) and directly during testing.
 """
+import os
 import sys
 import importlib
 from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def private_umask():
+    """Create files 0600 while a test builds a database outside MessageStore.
+
+    A store refuses an existing SQLite file that is not 0600 where it cannot
+    tighten it without dropping SQLite locks (no O_PATH, e.g. macOS). Tests
+    that create legacy or foreign databases with raw sqlite3, or open another
+    store first, create them private, as MessageStore itself does.
+    """
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
 
 # Make the repo root importable (for agent.context_engine etc.)
 repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)

@@ -66,7 +66,7 @@ def test_invalid_or_naive_source_timestamp_stays_unknown(tmp_path):
     assert all(row["ingested_at"] == row["timestamp"] for row in rows)
 
 
-def test_legacy_row_migration_backfills_ingest_only(tmp_path):
+def test_legacy_row_migration_backfills_ingest_only(tmp_path, private_umask):
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(db_path)
     conn.executescript(
@@ -127,7 +127,7 @@ def test_fts_search_preserves_time_contract_fields(tmp_path):
     assert fts_row["observed_at_source"] == direct["observed_at_source"] == "host_message_timestamp"
 
 
-def test_schema_classifier_accepts_only_declared_time_sidecars(tmp_path):
+def test_schema_classifier_accepts_only_declared_time_sidecars(tmp_path, private_umask):
     db_path = tmp_path / "classified.db"
     dag = SummaryDAG(db_path)
     store = MessageStore(db_path)

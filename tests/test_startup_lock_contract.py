@@ -350,7 +350,9 @@ def _pause_session_end_flush(monkeypatch, engine: LCMEngine) -> tuple[threading.
     entered = threading.Event()
     release = threading.Event()
 
-    def paused_ingest(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def paused_ingest(
+        messages: list[dict[str, Any]], *, _on_close_accounted: object = None,
+    ) -> list[dict[str, Any]]:
         entered.set()
         release.wait(JOIN_GUARD_S)
         return messages
@@ -451,7 +453,9 @@ def test_overlapping_session_end_hooks_restore_timeouts(tmp_path, monkeypatch):
     entered, release = _pause_session_end_flush(monkeypatch, clone_a)
     b_flushes: list[int] = []
 
-    def recording_ingest(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def recording_ingest(
+        messages: list[dict[str, Any]], *, _on_close_accounted: object = None,
+    ) -> list[dict[str, Any]]:
         b_flushes.append(len(messages))
         return messages
 

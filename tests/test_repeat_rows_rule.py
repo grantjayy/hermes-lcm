@@ -563,10 +563,11 @@ def test_first_new_message_after_a_compaction_is_stored(compacted, boundary, hos
         "SELECT session_id, content, observed_at FROM messages WHERE observed_at = 1000.0"
     ).fetchall()
     assert stored == [(session_id, "brand new after the compaction", 1000.0)]
-    # After a compaction notice, and after a list that the host changed, the stored rows decide what is new.
-    # The last kept answer is then stored again, because it has no host timestamp.
+    # A same-ID in-place compaction notice keeps compress()'s cursor, so an unchanged list stores only the
+    # new message. After a new session ID, and after a list that the host changed, the stored rows decide
+    # what is new; the last kept answer is then stored again, because it has no host timestamp.
     if host_list == "as_returned":
-        assert _count(engine) == rows + (2 if boundary == "same_id_notice" else 1)
+        assert _count(engine) == rows + 1
     elif host_list == "row_inserted" and boundary != "new_session_id":
         # The inserted host row, the new message, and the last kept answer. No other kept row is stored again.
         assert _count(engine) == rows + 3

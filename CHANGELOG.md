@@ -31,17 +31,21 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 - Broad newest-first message searches no longer time out on large stores.
   `MessageStore.search` now picks the result row ids first and computes rank,
   snippet and columns only for those rows; results are unchanged.
+- Hide `lcm_retrieve` and `lcm_query_state` from both tool exposure paths when adaptive retrieval or assertions, respectively, are disabled.
 - Build the synthetic PEM redaction fixture at runtime so Hermes plugin security scanning no longer reports an embedded private key.
 - Declare the three registered hooks in plugin.yaml while retaining the 15 public context-engine tool schemas in the manifest.
-- SQLite artifact hardening no longer opens a descriptor on an existing
-  `lcm.db`, `-wal`, `-shm` or `-journal`. On POSIX, closing any descriptor for a
-  file releases every advisory lock the process holds on it, including its live
-  SQLite connections' locks, which let a sibling process checkpoint and unlink a
-  WAL generation that was still in use (see
-  <https://www.sqlite.org/howtocorrupt.html>, section 2.2). Existing artifacts
-  are now validated with `lstat` and tightened with a path-relative `chmod`;
-  only creation of a brand-new database file still uses a descriptor
-  (`O_CREAT|O_EXCL`). Symlink and hardlink rejection is unchanged.
+- SQLite artifact hardening no longer drops the locks of live SQLite
+  connections. On POSIX, closing any descriptor for a file releases every
+  advisory lock the process holds on it, which let a sibling process checkpoint
+  and unlink a WAL generation that was still in use (see
+  <https://www.sqlite.org/howtocorrupt.html>, section 2.2). An existing
+  `lcm.db`, `-wal`, `-shm` or `-journal` that is already 0600 is no longer
+  opened. One that needs tightening is changed through an `O_PATH` descriptor
+  on Linux, whose close leaves the locks alone. Where no such lock-safe path
+  exists (macOS), LCM refuses to open the store and names the file to
+  `chmod 600`. Creating a new database file still uses `O_CREAT|O_EXCL`, and
+  symlink and hardlink rejection is unchanged. From upstream pull request 693
+  by RitwickVerma.
 
 ## v1.0.0-rc.1 - 2026-09-03
 
