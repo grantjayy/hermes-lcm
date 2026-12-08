@@ -1172,7 +1172,7 @@ def test_run_versioned_migrations_accepts_current_schema(tmp_path):
         conn.close()
 
 
-def test_message_store_refuses_newer_schema_before_startup_ddl(tmp_path):
+def test_message_store_refuses_newer_schema_before_startup_ddl(tmp_path, private_umask):
     from hermes_lcm.store import MessageStore
 
     db_path = tmp_path / "newer-message.db"
@@ -1213,7 +1213,7 @@ def test_lifecycle_state_store_refuses_newer_schema_before_writable_pragmas_or_d
     assert _journal_mode(db_path) == "delete"
     assert _table_names(db_path) == {"metadata"}
 
-def test_message_store_refuses_newer_schema_before_configuring_connection(tmp_path, monkeypatch):
+def test_message_store_refuses_newer_schema_before_configuring_connection(tmp_path, monkeypatch, private_umask):
     from hermes_lcm.store import MessageStore
     import hermes_lcm.store as store_module
 

@@ -824,6 +824,7 @@ def evaluate_question(
     from hermes_lcm.chunking import iter_message_chunks
     from hermes_lcm.config import LCMConfig
     from hermes_lcm.dag import SummaryDAG, SummaryNode
+    from hermes_lcm.sqlite_util import _prepare_private_sqlite_file
     from hermes_lcm.store import MessageStore
     from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 
@@ -839,6 +840,10 @@ def evaluate_question(
     ingest_start = time.perf_counter()
     # F7: clone a pre-migrated template instead of re-running schema bootstrap.
     if db_template is not None and db_template.is_file():
+        # Create the clone 0600 before copying into it: copyfile keeps an
+        # existing file's mode, and a store refuses a non-0600 database where
+        # it cannot tighten one without dropping SQLite locks (macOS).
+        _prepare_private_sqlite_file(db_path)
         shutil.copyfile(db_template, db_path)
     store = MessageStore(str(db_path), ingest_protection_config=config)
     dag = SummaryDAG(str(db_path))

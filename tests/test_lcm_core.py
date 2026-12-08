@@ -2028,7 +2028,7 @@ class TestMessageStore:
         ).fetchone()
         assert marker is not None and marker[0] == str(store_id)
 
-    def test_init_repairs_malformed_message_fts_and_sets_schema_version(self, tmp_path):
+    def test_init_repairs_malformed_message_fts_and_sets_schema_version(self, tmp_path, private_umask):
         db_path = tmp_path / "legacy-store.db"
         conn = sqlite3.connect(db_path)
         conn.executescript(
@@ -2073,7 +2073,7 @@ class TestMessageStore:
 
         store.close()
 
-    def test_init_recreates_missing_message_fts_trigger(self, tmp_path):
+    def test_init_recreates_missing_message_fts_trigger(self, tmp_path, private_umask):
         db_path = tmp_path / "legacy-trigger.db"
         conn = sqlite3.connect(db_path)
         conn.executescript(
@@ -2301,7 +2301,7 @@ class TestMessageStore:
 
         assert results == []
 
-    def test_init_low_disk_degrades_without_leaving_broken_message_fts_triggers(self, tmp_path, monkeypatch):
+    def test_init_low_disk_degrades_without_leaving_broken_message_fts_triggers(self, tmp_path, monkeypatch, private_umask):
         db_path = tmp_path / "low-disk-broken-message-fts.db"
         conn = sqlite3.connect(db_path)
         conn.executescript(
@@ -2354,7 +2354,7 @@ class TestMessageStore:
         finally:
             store.close()
 
-    def test_init_repairs_message_fts_drifted_row_count(self, tmp_path):
+    def test_init_repairs_message_fts_drifted_row_count(self, tmp_path, private_umask):
         db_path = tmp_path / "message-fts-drift.db"
         conn = sqlite3.connect(db_path)
         conn.executescript(
@@ -3529,7 +3529,7 @@ class TestLifecycleStateStore:
         assert state.row_count() == 0
         state.close()
 
-    def test_prune_empty_sessions_preserves_row_with_messages(self, tmp_path):
+    def test_prune_empty_sessions_preserves_row_with_messages(self, tmp_path, private_umask):
         db_path = tmp_path / "prune-msg.db"
         state = LifecycleStateStore(db_path)
         store = MessageStore(db_path)
@@ -3577,7 +3577,7 @@ class TestLifecycleStateStore:
         assert state.row_count() == 1
         state.close()
 
-    def test_prune_empty_sessions_handles_mixed_state(self, tmp_path):
+    def test_prune_empty_sessions_handles_mixed_state(self, tmp_path, private_umask):
         db_path = tmp_path / "prune-mixed.db"
         state = LifecycleStateStore(db_path)
         store = MessageStore(db_path)
@@ -3594,7 +3594,7 @@ class TestLifecycleStateStore:
         assert remaining is not None
         state.close()
 
-    def test_prune_empty_sessions_returns_zero_on_no_candidates(self, tmp_path):
+    def test_prune_empty_sessions_returns_zero_on_no_candidates(self, tmp_path, private_umask):
         db_path = tmp_path / "prune-nocand.db"
         state = LifecycleStateStore(db_path)
         store = MessageStore(db_path)

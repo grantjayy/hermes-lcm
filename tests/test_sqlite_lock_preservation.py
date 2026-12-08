@@ -1,4 +1,4 @@
-"""Regression coverage: hardening SQLite artifacts must never hold a descriptor.
+"""Regression coverage: hardening SQLite artifacts must not drop a live connection's locks.
 
 POSIX advisory locks belong to the *process*, not the descriptor: closing ANY
 descriptor that refers to a file silently releases every lock the process holds
@@ -11,12 +11,13 @@ took the exclusive lock, checkpointed, and *unlinked* the ``-wal``/``-shm`` the
 gateway was still using. New openers recreated them, so two generations wrote
 one database file and the file's page versions diverged.
 
-The invariant is therefore structural, not conditional on the file's current
-mode: restricting an EXISTING SQLite artifact must never open a descriptor on
-it, whether or not the mode already is 0600. These tests assert the observable
-consequence (a sibling process opening and closing the database must not unlink
-or replace a live holder's sidecars) and the mechanism (no existing artifact is
-ever opened, and loose modes are still tightened by path-based ``chmod``).
+Private (0600) artifacts are the steady state. These tests assert the
+observable consequence for it (a sibling process opening and closing the
+database must not unlink or replace a live holder's sidecars), that existing
+private artifacts are left unopened, and that creation stays exclusive and
+private. Tightening a looser mode, and refusing where no lock-safe chmod
+exists, is covered by ``test_sqlite_lock_retention.py`` and
+``test_storage_permissions.py``.
 """
 
 from __future__ import annotations
@@ -36,9 +37,6 @@ from hermes_lcm.store import MessageStore
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX fcntl lock semantics")
 
 _HELPERS = ["_restrict_existing_sqlite_artifacts", "_prepare_private_sqlite_file"]
-# 0600 is the steady state; the others are the "mode really needs tightening"
-# cases (legacy 0644 files, a group-readable restore, an over-tight leftover).
-_MODES = [0o600, 0o644, 0o640, 0o400]
 
 _SIBLING = (
     "import sqlite3, sys\n"
@@ -70,7 +68,7 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
-def _wal_holder(db_path: Path, *, mode: int = 0o600) -> sqlite3.Connection:
+def _wal_holder(db_path: Path) -> sqlite3.Connection:
     """A connection with live WAL state, like the gateway's long-lived store."""
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -79,8 +77,7 @@ def _wal_holder(db_path: Path, *, mode: int = 0o600) -> sqlite3.Connection:
     conn.commit()
     conn.execute("SELECT count(*) FROM t").fetchone()
     for artifact in _artifacts(db_path):
-        # Keep the holder's own database writable even for the over-tight case.
-        os.chmod(artifact, mode if artifact != db_path else mode | 0o200)
+        os.chmod(artifact, 0o600)
     return conn
 
 
@@ -104,28 +101,6 @@ def _assert_generation_survives_sibling(db_path: Path, holder: sqlite3.Connectio
     assert holder.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
-@pytest.fixture(params=["native", "fallback"])
-def chmod_strategy(request, monkeypatch):
-    """Exercise both descriptor-free chmod strategies on every platform.
-
-    ``native`` uses ``chmod(dir_fd=..., follow_symlinks=False)`` where the OS
-    provides it (macOS/BSD); ``fallback`` simulates a platform without it
-    (Linux), which uses a plain ``chmod(dir_fd=...)`` after lstat validation.
-    """
-    if request.param == "native":
-        if not (
-            os.chmod in os.supports_dir_fd and os.chmod in os.supports_follow_symlinks
-        ):
-            pytest.skip("platform has no no-follow chmod; covered by the fallback leg")
-    else:
-        monkeypatch.setattr(
-            os,
-            "supports_follow_symlinks",
-            set(os.supports_follow_symlinks) - {os.chmod},
-        )
-    return request.param
-
-
 def test_control_sibling_close_leaves_live_wal_generation_alone(tmp_path):
     """Sanity: with no stray descriptor work, the sibling must not disturb the holder."""
     db_path = tmp_path / "lcm.db"
@@ -136,13 +111,10 @@ def test_control_sibling_close_leaves_live_wal_generation_alone(tmp_path):
         holder.close()
 
 
-@pytest.mark.parametrize("mode", _MODES, ids=lambda m: f"{m:04o}")
 @pytest.mark.parametrize("helper", _HELPERS)
-def test_artifact_hardening_does_not_strand_live_wal_generation(
-    tmp_path, chmod_strategy, helper, mode
-):
+def test_artifact_hardening_does_not_strand_live_wal_generation(tmp_path, helper):
     db_path = tmp_path / "lcm.db"
-    holder = _wal_holder(db_path, mode=mode)
+    holder = _wal_holder(db_path)
     try:
         getattr(sqlite_util_module, helper)(db_path)
         assert {p.name: _mode(p) for p in _artifacts(db_path)} == {
@@ -153,17 +125,13 @@ def test_artifact_hardening_does_not_strand_live_wal_generation(
         holder.close()
 
 
-@pytest.mark.parametrize("loose", [False, True], ids=["private", "loose"])
-def test_second_store_in_same_process_does_not_strand_first_stores_wal(tmp_path, loose):
+def test_second_store_in_same_process_does_not_strand_first_stores_wal(tmp_path):
     """The production shape: gateway holds a store, a cron job builds another."""
     db_path = tmp_path / "lcm.db"
     first = MessageStore(db_path)
     try:
         first.append("s", {"role": "user", "content": "alpha"})
         first.commit()
-        if loose:
-            for artifact in _artifacts(db_path):
-                os.chmod(artifact, 0o644)
         second = MessageStore(db_path)  # _init_db re-runs the artifact hardening
         try:
             assert all(_mode(p) == 0o600 for p in _artifacts(db_path))
@@ -174,12 +142,10 @@ def test_second_store_in_same_process_does_not_strand_first_stores_wal(tmp_path,
         first.close()
 
 
-@pytest.mark.parametrize("mode", _MODES, ids=lambda m: f"{m:04o}")
-@pytest.mark.parametrize("helper", _HELPERS)
-def test_existing_artifacts_are_never_opened(tmp_path, monkeypatch, chmod_strategy, helper, mode):
-    """Mechanism: no descriptor on an existing db/-wal/-shm means no lock can be dropped."""
+def test_prepare_never_opens_existing_private_artifacts(tmp_path, monkeypatch):
+    """Mechanism: no descriptor on an existing private db/-wal/-shm means no lock can be dropped."""
     db_path = tmp_path / "lcm.db"
-    holder = _wal_holder(db_path, mode=mode)
+    holder = _wal_holder(db_path)
     try:
         names = {p.name for p in _artifacts(db_path)}
         opened: list[str] = []
@@ -192,39 +158,12 @@ def test_existing_artifacts_are_never_opened(tmp_path, monkeypatch, chmod_strate
             return real_open(path, flags, mode, dir_fd=dir_fd)
 
         monkeypatch.setattr(sqlite_util_module.os, "open", recording_open)
-        getattr(sqlite_util_module, helper)(db_path)
+        sqlite_util_module._prepare_private_sqlite_file(db_path)
 
         assert not names.intersection(opened), (
-            f"{helper} opened existing SQLite artifacts (mode {mode:04o}): "
+            f"_prepare_private_sqlite_file opened existing SQLite artifacts: "
             f"{sorted(names.intersection(opened))}"
         )
-        assert all(_mode(p) == 0o600 for p in _artifacts(db_path))
-    finally:
-        holder.close()
-
-
-def test_loose_artifacts_are_tightened_by_path_chmod(tmp_path, monkeypatch, chmod_strategy):
-    """Tightening goes through chmod relative to the verified directory, never a descriptor."""
-    db_path = tmp_path / "lcm.db"
-    holder = _wal_holder(db_path, mode=0o644)
-    try:
-        calls: list[tuple[str, dict]] = []
-        real_chmod = os.chmod
-
-        def recording_chmod(path, mode, **kwargs):
-            calls.append((os.fspath(path), kwargs))
-            return real_chmod(path, mode, **kwargs)
-
-        monkeypatch.setattr(sqlite_util_module.os, "chmod", recording_chmod)
-        sqlite_util_module._restrict_existing_sqlite_artifacts(db_path)
-
-        assert sorted(name for name, _ in calls) == sorted(p.name for p in _artifacts(db_path))
-        for _, kwargs in calls:
-            assert isinstance(kwargs.get("dir_fd"), int)
-            if chmod_strategy == "native":
-                assert kwargs.get("follow_symlinks") is False
-            else:
-                assert kwargs.get("follow_symlinks", True) is True
         assert all(_mode(p) == 0o600 for p in _artifacts(db_path))
     finally:
         holder.close()
@@ -293,7 +232,7 @@ def test_restrict_does_not_create_missing_artifacts(tmp_path):
 
 
 @pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
-def test_symlinked_artifact_is_refused_without_touching_target(tmp_path, chmod_strategy, suffix):
+def test_symlinked_artifact_is_refused_without_touching_target(tmp_path, suffix):
     db_path = tmp_path / "lcm.db"
     target = tmp_path / "unrelated.txt"
     target.write_text("shared", encoding="utf-8")
@@ -307,7 +246,7 @@ def test_symlinked_artifact_is_refused_without_touching_target(tmp_path, chmod_s
 
 
 @pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
-def test_hardlinked_artifact_is_refused_without_touching_target(tmp_path, chmod_strategy, suffix):
+def test_hardlinked_artifact_is_refused_without_touching_target(tmp_path, suffix):
     db_path = tmp_path / "lcm.db"
     target = tmp_path / "unrelated.txt"
     target.write_text("shared", encoding="utf-8")
@@ -317,38 +256,4 @@ def test_hardlinked_artifact_is_refused_without_touching_target(tmp_path, chmod_
     with pytest.raises(OSError, match="SQLite artifact"):
         sqlite_util_module._restrict_existing_sqlite_artifacts(db_path)
 
-    assert _mode(target) == 0o644
-
-
-def test_native_nofollow_chmod_never_follows_a_swapped_in_symlink(tmp_path, monkeypatch):
-    """Where the OS offers no-follow chmod, a symlink swapped in after lstat is inert."""
-    if not (os.chmod in os.supports_dir_fd and os.chmod in os.supports_follow_symlinks):
-        pytest.skip("platform has no no-follow chmod")
-    db_path = tmp_path / "lcm.db"
-    holder = _wal_holder(db_path, mode=0o644)
-    wal = db_path.with_name(db_path.name + "-wal")
-    target = tmp_path / "unrelated.txt"
-    target.write_text("shared", encoding="utf-8")
-    target.chmod(0o644)
-    real_chmod = os.chmod
-    swapped = False
-
-    def swapping_chmod(path, mode, **kwargs):
-        nonlocal swapped
-        if not swapped and path == wal.name:
-            swapped = True
-            wal.rename(tmp_path / "displaced-wal")
-            wal.symlink_to(target)
-        return real_chmod(path, mode, **kwargs)
-
-    monkeypatch.setattr(sqlite_util_module.os, "chmod", swapping_chmod)
-    try:
-        with pytest.raises(OSError):
-            sqlite_util_module._restrict_existing_sqlite_artifacts(db_path)
-    finally:
-        wal.unlink()
-        (tmp_path / "displaced-wal").rename(wal)
-        holder.close()
-
-    assert swapped is True
     assert _mode(target) == 0o644
