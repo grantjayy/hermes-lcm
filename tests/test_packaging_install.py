@@ -595,6 +595,72 @@ def test_plugin_entrypoint_registers_bundled_skill_and_active_lcm_recall_policy(
     ctx.engine.shutdown()
 
 
+def test_recall_policy_injection_off_sends_only_preanswer_evidence(tmp_path, monkeypatch):
+    module = _load_plugin_entrypoint_module("hermes_lcm_packaging_policy_injection_off")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+    monkeypatch.setenv("LCM_RECALL_POLICY_INJECTION", "false")
+    monkeypatch.setenv("LCM_PREANSWER_EVIDENCE_ENABLED", "true")
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
+    hooks = {}
+
+    class _Ctx:
+        def __init__(self):
+            self.engine = None
+
+        def register_context_engine(self, engine):
+            self.engine = engine
+
+        def register_hook(self, name, callback):
+            hooks.setdefault(name, []).append(callback)
+
+    ctx = _Ctx()
+    module.register(ctx)
+    hook = hooks["pre_llm_call"][0]
+    ctx.engine.on_session_start("active-session", platform="cli")
+    source_text = "I was preparing to move away from Austin."
+    source_id = ctx.engine._store.append(
+        "prior-session",
+        {"role": "user", "content": source_text, "timestamp": 1_712_275_200},
+    )
+    ctx.engine._store.append(
+        "prior-session",
+        {
+            "role": "user",
+            "content": "I moved to Denver and live there now.",
+            "timestamp": 1_712_275_260,
+        },
+    )
+
+    ordinary = hook(
+        session_id="active-session",
+        user_message="Where do I live now?",
+        enabled_toolsets=[],
+    )
+    routed = hook(
+        session_id="active-session",
+        user_message="Where do I live now?",
+        baseline_refs=[
+            {
+                "exact_ref": f"lcm:{source_id}:0-{len(source_text)}",
+                "quote": source_text,
+            }
+        ],
+        conversation_history=[
+            {
+                "role": "user",
+                "content": "Where do I live now?",
+                "timestamp": 1_712_361_600,
+            }
+        ],
+    )
+
+    assert ordinary is None
+    assert routed["context"].startswith("[Hermes-LCM selective session evidence")
+    assert "Denver" in routed["context"]
+    assert "Hermes-LCM Recall Policy" not in routed["context"]
+    ctx.engine.shutdown()
+
+
 def test_pre_llm_hook_disabled_toolset_is_identical_and_routed_adds_exact_session_evidence(
     tmp_path, monkeypatch
 ):

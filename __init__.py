@@ -162,6 +162,14 @@ def _effective_preanswer_mode(config) -> str:
     return raw if raw in {"off", "legacy_selective", "requirements_v1"} else "off"
 
 
+def _without_recall_policy(response: dict, recall_policy: str) -> dict | None:
+    """The hook response without the standing policy; None when nothing else remains."""
+    context = response["context"]
+    if context == recall_policy:
+        return None
+    return {"context": context.removeprefix(f"{recall_policy}\n\n")}
+
+
 def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
     """Keep ordinary baseline bytes, or add one bounded product-owned delta."""
     enabled_toolsets = payload.get("enabled_toolsets")
@@ -461,7 +469,11 @@ def register(ctx):
                 )
                 if active_engine is None or getattr(active_engine, "name", None) != "lcm":
                     return None
-                return _pre_llm_context(active_engine, recall_policy, payload)
+                response = _pre_llm_context(active_engine, recall_policy, payload)
+                config = getattr(active_engine, "_config", None)
+                if getattr(config, "recall_policy_injection", True):
+                    return response
+                return _without_recall_policy(response, recall_policy)
 
             register_hook("pre_llm_call", _on_pre_llm_call)
         except Exception as exc:
