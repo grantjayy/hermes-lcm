@@ -409,6 +409,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int),
     _EnvFieldSpec("proactive_recall_provider", "LCM_PROACTIVE_RECALL_PROVIDER", str),
     _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool),
+    _EnvFieldSpec("recall_policy_injection", "LCM_RECALL_POLICY_INJECTION", bool),
     _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str),
     _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool),
     _EnvFieldSpec("selective_compiler_model", "LCM_SELECTIVE_COMPILER_MODEL", str),
@@ -722,6 +723,12 @@ class LCMConfig:
     # keep a local fastembed provider for the offline injection path even when
     # interactive search uses voyage). Empty => reuse the main provider/model.
     proactive_recall_provider: str = ""
+    # Whether the ``pre_llm_call`` hook adds the recall policy to each user
+    # turn. Hermes replays the injected bytes of every past turn, so the policy
+    # accumulates once per turn until compaction. Set False on a host whose
+    # system prompt already carries the recall rules; pre-answer evidence is
+    # still delivered.
+    recall_policy_injection: bool = True
     # Product-owned automatic evidence validation at the official
     # ``pre_llm_call`` seam. Default-off preserves the exact ordinary hook
     # context and performs no retrieval or computation work.

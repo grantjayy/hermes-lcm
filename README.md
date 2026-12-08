@@ -306,6 +306,11 @@ system-prompt cache prefix. The policy:
   through the appropriate existing tools;
 - does not force a tool call when the current context is already sufficient.
 
+Set `LCM_RECALL_POLICY_INJECTION=false` to stop the per-turn policy on a host
+whose system prompt already carries the recall rules. Hermes replays the
+injected text of every past turn, so the policy otherwise accumulates once per
+turn until compaction. Pre-answer evidence is still delivered.
+
 The canonical bytes live in
 `skills/hermes-lcm/references/recall-policy.md`. Merely loading the plugin does
 not inject them when another context engine is serving the session. Older hosts
