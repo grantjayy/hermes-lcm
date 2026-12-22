@@ -13,6 +13,12 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A subagent now gets its own context window and compaction threshold. LCM
+  dropped the host's `update_model` call on a subagent's own new engine, so the
+  threshold stayed 0. The subagent never compacted before the provider refused
+  the request. After the recovery compaction, the host still read the smaller
+  request as over the threshold and stopped the subagent. Taken from upstream
+  pull request 685 by trevornk.
 - LCM no longer stores a conversation again after a compaction or after a
   new agent binds to a stored session. When LCM cannot find its place in the
   incoming list, it compares the list with the stored rows of the session and
