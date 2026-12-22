@@ -1118,6 +1118,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._lcm_current_start_allows_bypass_lineage = False
         self._auxiliary_session_lock = threading.RLock()
         self._host_fallback_compressor: Any = None
+        self._delegated_child_session_ids: set[str] = set()
         self._host_fallback_session_id = ""
         self._host_fallback_import_warning_logged = False
         # The scheduler associates this identity only with outstanding work, so
@@ -3116,6 +3117,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         previous_conversation_id = self._conversation_id
         requested_conversation_id = str(kwargs.get("conversation_id") or session_id)
         self._lcm_current_start_allows_bypass_lineage = False
+        if kwargs.get("platform") == "subagent":
+            self._delegated_child_session_ids.add(session_id)
+        elif kwargs.get("platform"):
+            self._delegated_child_session_ids.discard(session_id)
         requested_platform = str(kwargs.get("platform") or self._session_platform or "")
         same_binding_in_place_boundary = bool(
             boundary_reason == "compression"
@@ -4826,7 +4831,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                      provider: str = "",
                      api_mode: str = "") -> None:
         parent_session_id = self._in_process_parent_session_id({})
-        if parent_session_id:
+        # Protect an already-bound shared engine from an auxiliary caller, but
+        # initialize the child's own fresh clone. Clones have no bound session;
+        # dropping this update leaves an unconfigured prototype's clone at a
+        # zero threshold, disabling even bypass/host-fallback compaction.
+        if parent_session_id and self._session_id:
             logger.debug(
                 "LCM model update ignored for auxiliary child of %s",
                 parent_session_id,
