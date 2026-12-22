@@ -44,6 +44,14 @@ class BypassMixin:
             return "stateless session"
         return "active session"
 
+    def _bypasses_as_delegated_child(self) -> bool:
+        """True when the bypassed session is a subagent working on a delegated brief.
+
+        The brief is the child's first user row and the only copy of its task, so
+        its compaction must match what Hermes does for a child without LCM.
+        """
+        return self._bypass_lcm_session_id() in self._delegated_child_session_ids
+
     def _bypass_lcm_session_id(self) -> str:
         return self._thread_context_session_id() or self._session_id or "(unknown)"
 
@@ -171,6 +179,10 @@ class BypassMixin:
                 exc,
             )
             return None
+        if self._bypasses_as_delegated_child() and hasattr(compressor, "pin_task_turn"):
+            # Hermes pins the brief only on its own top-level compressor, not on one
+            # nested in a plugin engine. Unpinned, a later steer replaces the task.
+            compressor.pin_task_turn = True
         self._host_fallback_compressor = compressor
         self._host_fallback_session_id = session_id
         self._sync_host_fallback_compressor(compressor)
@@ -449,7 +461,13 @@ class BypassMixin:
             messages=safe_messages,
         )
 
+        # The deterministic trim can cut or drop the brief to reach the soft trigger.
+        # A child without its task is worse than one that stops with an overflow error.
+        delegated_child = self._bypasses_as_delegated_child()
         compressor = self._get_host_fallback_compressor()
+        if compressor is None and delegated_child:
+            self._last_compress_aborted = True
+            return safe_messages
         if compressor is None:
             compacted = self._fallback_tail_compaction(safe_messages, target_tokens=target_tokens)
             if compacted != messages:
@@ -474,6 +492,16 @@ class BypassMixin:
                 )
         except Exception as exc:
             self._mirror_host_fallback_state(compressor)
+            if delegated_child:
+                logger.warning(
+                    "LCM Hermes native ContextCompressor failed for delegated child %s; keeping its messages unchanged: %s",
+                    session_id,
+                    exc,
+                )
+                self._host_fallback_compressor = None
+                self._host_fallback_session_id = ""
+                self._last_compress_aborted = True
+                return safe_messages
             logger.warning(
                 "LCM Hermes native ContextCompressor failed for bypassed %s %s; using deterministic trim: %s",
                 reason,
@@ -491,7 +519,7 @@ class BypassMixin:
         after_count = int(getattr(compressor, "compression_count", before_count) or before_count)
         self.compression_count += max(1, after_count - before_count)
         compacted = self._sanitize_active_context_messages(compacted)
-        if target_tokens is not None and count_messages_tokens(compacted) > target_tokens:
+        if not delegated_child and target_tokens is not None and count_messages_tokens(compacted) > target_tokens:
             compacted = self._fallback_tail_compaction(safe_messages, target_tokens=target_tokens)
             if compacted != safe_messages:
                 self._last_compress_aborted = False

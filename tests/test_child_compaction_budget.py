@@ -4,7 +4,9 @@ Match the host's order: clone an unconfigured registered prototype, update the
 clone from an auxiliary agent frame, then bind with the clone's context length.
 Do not mock auxiliary detection or initialize the prototype with the child model.
 """
+import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Iterator
 from unittest.mock import Mock
 
@@ -141,3 +143,87 @@ def test_shared_bound_parent_remains_protected(prototype: LCMEngine) -> None:
         assert child.engine.threshold_tokens == 110_000
     finally:
         child.engine.shutdown()
+
+
+BRIEF = {"role": "user", "content": "order data " * 9_000 + "TASK: find the largest order"}
+
+
+class NativeCompressor:
+    """Host compressor boundary: records the pin and returns a chosen result."""
+
+    pin_task_turn = False
+    compression_count = 0
+
+    def __init__(self, result: object = None) -> None:
+        self.result = result
+
+    def update_model(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    def compress(self, messages: list[dict[str, str]], **kwargs: object) -> object:
+        if isinstance(self.result, Exception):
+            raise self.result
+        return messages if self.result is None else self.result
+
+
+def install_native(monkeypatch: pytest.MonkeyPatch, native: NativeCompressor) -> None:
+    module = ModuleType("agent.context_compressor")
+    monkeypatch.setattr(module, "ContextCompressor", lambda *args, **kwargs: native, raising=False)
+    monkeypatch.setitem(sys.modules, "agent.context_compressor", module)
+
+
+@pytest.mark.parametrize("result", [None, RuntimeError("summary route down")], ids=["no-op", "native-error"])
+def test_child_brief_over_the_trigger_is_never_cut(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch, result: object,
+) -> None:
+    install_native(monkeypatch, NativeCompressor(result))
+    child = ChildAgentFrame(prototype)
+    child.update_model(child.engine, 50_000)  # An 11,000-token trigger, below the brief alone.
+    try:
+        assert child.compress_if_due([BRIEF]) == [BRIEF]
+    finally:
+        child.engine.shutdown()
+
+
+def test_child_brief_survives_without_a_native_compressor(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    child = ChildAgentFrame(prototype)
+    child.update_model(child.engine, 50_000)
+    monkeypatch.setattr(child.engine, "_get_host_fallback_compressor", lambda: None)
+    try:
+        assert child.compress_if_due([BRIEF]) == [BRIEF]
+    finally:
+        child.engine.shutdown()
+
+
+def test_child_native_compressor_pins_the_brief(prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    native = NativeCompressor()
+    install_native(monkeypatch, native)
+    child = ChildAgentFrame(prototype)
+    try:
+        child.compress_if_due([BRIEF])
+        assert native.pin_task_turn is True
+    finally:
+        child.engine.shutdown()
+
+
+def test_other_bypassed_sessions_keep_the_trim_and_stay_unpinned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = NativeCompressor()
+    install_native(monkeypatch, native)
+    engine = LCMEngine(
+        config=LCMConfig(
+            database_path=str(tmp_path / "lcm.db"), context_threshold=0.22, stateless_session_patterns=["cron:*"],
+        ),
+        hermes_home=str(tmp_path),
+    )
+    try:
+        engine.update_model("cron-model", 50_000)
+        engine.on_session_start("job", platform="cron", context_length=50_000)
+        result = engine.compress([BRIEF], current_tokens=20_000)
+        assert len(result[0]["content"]) < 600
+        assert native.pin_task_turn is False
+    finally:
+        engine.shutdown()
