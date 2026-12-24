@@ -12245,7 +12245,9 @@ class TestEngineCompress:
             result = {"role": "tool", "tool_call_id": "call-1", "content": "result " + "word " * 40}
             chunk = [question, call, result]
             assert instance._next_leaf_rescue_chunk(chunk, count_messages_tokens(chunk)) == [question]
-            assert instance._next_leaf_rescue_chunk([call, result], count_messages_tokens([call, result])) == [call, result]
+            assert instance._next_leaf_rescue_chunk([call, result], count_messages_tokens([call, result])) == []
+            # A chunk that holds the call takes its result too, even above the limit.
+            assert instance._select_oldest_leaf_chunk([*chunk, question], count_messages_tokens([question, call])) == chunk
         finally:
             instance.shutdown()
 

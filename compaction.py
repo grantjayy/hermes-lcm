@@ -379,18 +379,18 @@ class CompactionMixin:
         candidate_raw: List[Dict[str, Any]],
         working_leaf_chunk_tokens: int,
     ) -> List[Dict[str, Any]]:
-        # End a chunk only where no tool result follows. A result whose call was
-        # already summarized is an orphan, and replay drops it before any summary
-        # has seen it.
-        end = 0
+        selected: list[Dict[str, Any]] = []
         used = 0
-        for index, msg in enumerate(candidate_raw, start=1):
-            used += count_message_tokens(msg)
-            if used > working_leaf_chunk_tokens and end:
+        for msg in candidate_raw:
+            msg_tokens = count_message_tokens(msg)
+            # Tool results stay with their call, even above the limit. A result
+            # whose call was already summarized is an orphan, and replay drops it
+            # before any summary has seen it.
+            if used + msg_tokens > working_leaf_chunk_tokens and selected and msg.get("role") != "tool":
                 break
-            if index == len(candidate_raw) or candidate_raw[index].get("role") != "tool":
-                end = index
-        return candidate_raw[:end]
+            selected.append(msg)
+            used += msg_tokens
+        return selected
 
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
