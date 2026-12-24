@@ -582,7 +582,7 @@ What the main knobs do:
   pressure falls below the trigger. It always uses the largest configured leaf
   chunk (`LCM_DYNAMIC_LEAF_CHUNK_MAX` with dynamic chunking on), then condenses a too-large summary frontier toward
   `LCM_SUMMARY_PREFIX_TARGET_TOKENS` (`0` means one leaf chunk). The whole
-  invocation is bounded to 12 summary calls and 300 seconds between calls,
+  invocation is bounded to 12 summary passes, with no new pass after 300 seconds,
   persists each completed DAG pass, and publishes one active context at the end.
   It remains synchronous and does not enable deferred/background maintenance.
   After the first leaf pass, if a summary fails, it stops and keeps the

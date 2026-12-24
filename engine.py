@@ -2177,7 +2177,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if smaller and len(smaller) < len(current_chunk):
                 return smaller
 
-        return current_chunk[:-1]
+        return self._select_oldest_leaf_chunk(current_chunk, count_messages_tokens(current_chunk[:-1]))
 
     def _summarize_leaf_chunk_with_rescue(
         self,

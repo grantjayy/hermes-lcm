@@ -22,6 +22,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Compaction no longer drops a tool result from the active context. A leaf chunk
+  could end between a tool call and its result. The result then had no call, so
+  LCM removed it before any summary had seen it. This also happened without the
+  full sweep.
 - A threshold full sweep no longer replaces history with a raw cut when a later
   summary fails. It now stops and keeps those messages.
 - A subagent now gets its own context window and compaction threshold. LCM
