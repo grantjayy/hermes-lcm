@@ -2177,7 +2177,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if smaller and len(smaller) < len(current_chunk):
                 return smaller
 
-        return current_chunk[:-1]
+        end = len(current_chunk) - 1
+        while end and current_chunk[end].get("role") == "tool":
+            end -= 1
+        return current_chunk[:end]
 
     def _summarize_leaf_chunk_with_rescue(
         self,
@@ -6966,7 +6969,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
     ) -> tuple[int, int, int]:
-        """Persist one same-depth condensation and return source/output tokens and level."""
+        """Persist one same-depth condensation and return source/output tokens and level.
+
+        With a ``deadline`` (threshold full sweep) a level 3 raw cut raises instead
+        of replacing the existing summaries.
+        """
         if not nodes:
             raise ValueError("condensation requires at least one summary node")
         depth = nodes[0].depth
@@ -7002,6 +7009,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 "source_depth": depth,
             },
         )
+        if deadline is not None and level == 3:
+            raise RuntimeError("summarization failed, so the existing summaries stay")
         earliest_at, latest_at = self._dag.get_source_time_window(
             [node.node_id for node in nodes]
         )

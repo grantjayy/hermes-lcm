@@ -12036,7 +12036,7 @@ class TestEngineCompress:
         def fake_monotonic():
             nonlocal monotonic_calls
             monotonic_calls += 1
-            return 0.0 if monotonic_calls <= 2 else 121.0
+            return 0.0 if monotonic_calls <= 2 else 301.0
 
         def fake_leaf(chunk, focus_topic=None, deadline=None):
             del focus_topic, deadline
@@ -12095,6 +12095,159 @@ class TestEngineCompress:
             assert telemetry["status"] == "partial"
             assert telemetry["stop_reason"] == "leaf_summary_error"
             assert telemetry["budget_exhausted"] is False
+        finally:
+            instance.shutdown()
+
+    def test_threshold_full_sweep_keeps_history_raw_when_a_later_summary_fails(self, tmp_path, monkeypatch):
+        config = LCMConfig(
+            fresh_tail_count=2,
+            leaf_chunk_tokens=1,
+            threshold_full_sweep_enabled=True,
+            database_path=str(tmp_path / "lcm_threshold_sweep_raw_cut.db"),
+        )
+        instance = LCMEngine(config=config)
+        instance._session_id = "test-session"
+        instance.threshold_tokens = 1
+        messages = [{"role": "system", "content": "system"}] + [
+            {"role": "user", "content": f"history-{index} " + ("token " * 20)}
+            for index in range(4)
+        ] + [
+            {"role": "user", "content": "fresh"},
+            {"role": "assistant", "content": "answer"},
+        ]
+
+        def leaf(chunk, focus_topic=None, deadline=None):
+            del focus_topic, deadline
+            label = chunk[0]["content"].split()[0]
+            level = 3 if label == "history-1" else 1
+            return chunk, count_messages_tokens(chunk), f"summary of {label}", level, 1
+
+        monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", leaf)
+        try:
+            compressed = instance.compress(messages, current_tokens=count_messages_tokens(messages))
+            text = "\n".join(str(message.get("content") or "") for message in compressed)
+
+            assert [node.summary for node in instance._dag.get_session_nodes("test-session")] == [
+                "summary of history-0"
+            ]
+            assert all(f"history-{index} token" in text for index in (1, 2, 3))
+            assert instance.get_status()["threshold_full_sweep"]["stop_reason"] == "leaf_summary_error"
+        finally:
+            instance.shutdown()
+
+    def test_threshold_full_sweep_keeps_the_largest_chunk_as_the_backlog_shrinks(self, tmp_path, monkeypatch):
+        config = LCMConfig(
+            fresh_tail_count=2,
+            leaf_chunk_tokens=60,
+            dynamic_leaf_chunk_enabled=True,
+            dynamic_leaf_chunk_max=240,
+            threshold_full_sweep_enabled=True,
+            database_path=str(tmp_path / "lcm_threshold_sweep_chunk.db"),
+        )
+        instance = LCMEngine(config=config)
+        instance._session_id = "test-session"
+        instance.threshold_tokens = 1
+        messages = [{"role": "system", "content": "system"}] + [
+            {"role": "user", "content": f"history-{index} " + ("token " * 40)}
+            for index in range(8)
+        ] + [
+            {"role": "user", "content": "fresh"},
+            {"role": "assistant", "content": "answer"},
+        ]
+        chunks: list[int] = []
+
+        def leaf(chunk, focus_topic=None, deadline=None):
+            del focus_topic, deadline
+            chunks.append(len(chunk))
+            return chunk, count_messages_tokens(chunk), "summary", 1, 0
+
+        monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", leaf)
+        try:
+            instance.compress(messages, current_tokens=count_messages_tokens(messages))
+            assert chunks == [chunks[0]] * (8 // chunks[0]) + ([8 % chunks[0]] if 8 % chunks[0] else [])
+            assert chunks[0] > 1
+            assert instance.get_status()["threshold_full_sweep"]["summary_prefix_target_tokens"] == 240
+        finally:
+            instance.shutdown()
+
+    def test_threshold_full_sweep_keeps_summaries_when_condensation_fails(self, tmp_path, monkeypatch):
+        import hermes_lcm.engine as engine_module
+
+        instance = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm_threshold_sweep_condense.db")))
+        instance._session_id = "test-session"
+        for index in range(2):
+            instance._dag.add_node(SummaryNode(
+                session_id="test-session", depth=0, summary=f"kept {index}", token_count=2,
+                source_token_count=80, source_ids=[index + 1], source_type="messages",
+                created_at=time.time(), expand_hint="",
+            ))
+        monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **kwargs: ("raw cut", 3))
+        try:
+            nodes = instance._dag.get_session_nodes("test-session")
+            with pytest.raises(RuntimeError, match="existing summaries stay"):
+                instance._condense_summary_nodes(nodes, deadline=time.monotonic() + 60)
+            assert {node.summary for node in instance._dag.get_session_nodes("test-session")} == {"kept 0", "kept 1"}
+        finally:
+            instance.shutdown()
+
+    @pytest.mark.parametrize("full_sweep", [False, True])
+    def test_a_leaf_chunk_never_separates_a_tool_call_from_its_results(self, tmp_path, monkeypatch, full_sweep):
+        def exchange(index):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"call-{index}-{part}", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                    for part in range(2)
+                ]},
+                *({"role": "tool", "tool_call_id": f"call-{index}-{part}", "content": f"result-{index}-{part} " + "word " * 60}
+                  for part in range(2)),
+            ]
+
+        for limit in range(100, 420, 20):
+            config = LCMConfig(
+                fresh_tail_count=2,
+                leaf_chunk_tokens=limit,
+                dynamic_leaf_chunk_enabled=True,
+                dynamic_leaf_chunk_max=limit,
+                threshold_full_sweep_enabled=full_sweep,
+                database_path=str(tmp_path / f"lcm_tool_boundary_{limit}.db"),
+            )
+            instance = LCMEngine(config=config)
+            instance._session_id = "test-session"
+            messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "start"}]
+            messages += [message for index in range(4) for message in exchange(index)]
+            messages += [{"role": "user", "content": "fresh"}, {"role": "assistant", "content": "answer"}]
+            instance.threshold_tokens = count_messages_tokens(messages) - 1
+            summarized: list[str] = []
+
+            def leaf(chunk, focus_topic=None, deadline=None, summarized=summarized):
+                del focus_topic, deadline
+                level = 3 if summarized else 1  # every later summary fails
+                if level == 1:
+                    summarized.extend(str(message["content"]) for message in chunk)
+                return chunk, count_messages_tokens(chunk), "summary", level, 0
+
+            monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", leaf)
+            try:
+                compressed = instance.compress(messages, current_tokens=count_messages_tokens(messages))
+                seen = "\n".join(summarized + [str(message.get("content") or "") for message in compressed])
+                assert summarized
+                assert all(f"result-{index}-{part} " in seen for index in range(4) for part in range(2)), limit
+            finally:
+                instance.shutdown()
+
+    def test_leaf_rescue_never_separates_a_tool_call_from_its_result(self, tmp_path):
+        instance = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm_rescue_boundary.db")))
+        try:
+            question = {"role": "user", "content": "question " + "word " * 40}
+            call = {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call-1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            ]}
+            result = {"role": "tool", "tool_call_id": "call-1", "content": "result " + "word " * 40}
+            chunk = [question, call, result]
+            assert instance._next_leaf_rescue_chunk(chunk, count_messages_tokens(chunk)) == [question]
+            assert instance._next_leaf_rescue_chunk([call, result], count_messages_tokens([call, result])) == []
+            # A chunk that holds the call takes its result too, even above the limit.
+            assert instance._select_oldest_leaf_chunk([*chunk, question], count_messages_tokens([question, call])) == chunk
         finally:
             instance.shutdown()
 

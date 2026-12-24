@@ -150,7 +150,14 @@ def _config_bool_disabled(value) -> bool:
 
 
 def _hermes_config_path() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    # One gateway process can serve several profiles. Hermes binds the profile
+    # that is loading the plugin in a context variable, not in HERMES_HOME.
+    try:
+        from hermes_cli.config import get_hermes_home
+    except ImportError:
+        home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    else:
+        home = Path(get_hermes_home())
     return home / "config.yaml"
 
 
@@ -203,6 +210,7 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
     "context_threshold",
     "summary_reasoning_effort",
     "expansion_reasoning_effort",
+    "threshold_full_sweep_enabled",
 }
 
 
@@ -901,6 +909,19 @@ class LCMConfig:
                 continue
             parser = _PARSER_BY_TYPE[spec.py_type]
             setattr(c, spec.name, parser(spec.env_key, getattr(c, spec.name)))
+
+        # The environment is shared by every profile in one gateway, so the sweep
+        # can also be turned on per profile. The environment variable still wins.
+        lcm_yaml = _load_hermes_config_yaml().get("lcm")
+        sweep = lcm_yaml.get("threshold_full_sweep_enabled") if isinstance(lcm_yaml, dict) else None
+        if sweep is not None and "LCM_THRESHOLD_FULL_SWEEP_ENABLED" not in os.environ:
+            if isinstance(sweep, bool):
+                c.threshold_full_sweep_enabled = sweep
+                _record("threshold_full_sweep_enabled", "config_yaml:lcm.threshold_full_sweep_enabled")
+            else:
+                config_source_warnings.append(
+                    "lcm.threshold_full_sweep_enabled in config.yaml is not true or false and is ignored"
+                )
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = os.environ.get("LCM_SENSITIVE_PATTERNS")

@@ -5,7 +5,7 @@ from pathlib import Path
 import importlib.util
 import sqlite3
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -257,6 +257,38 @@ def test_lcm_status_json_reports_effective_config_sources(tmp_path, monkeypatch)
     assert payload["config_sources"]["summary_spend_backoff_seconds"] == "env:LCM_SUMMARY_SPEND_BACKOFF_SECONDS"
     assert engine._summary_spend_guard.max_calls == 0
     assert "fresh_tail_count" in payload["ignored_config_yaml_lcm_keys"]
+
+
+def test_full_sweep_setting_comes_from_the_profile_that_loads_the_plugin(tmp_path, monkeypatch):
+    launch_home, profile_home, invalid_home = (tmp_path / name for name in ("launch", "profile", "invalid"))
+    for home, text in (
+        (launch_home, "lcm:\n  context_threshold: 0.61\n"),
+        (profile_home, "lcm:\n  threshold_full_sweep_enabled: true\n"),
+        (invalid_home, "lcm:\n  threshold_full_sweep_enabled: many\n"),
+    ):
+        home.mkdir()
+        (home / "config.yaml").write_text(text)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.delenv("LCM_THRESHOLD_FULL_SWEEP_ENABLED", raising=False)
+    host = ModuleType("hermes_cli.config")
+    monkeypatch.setitem(sys.modules, "hermes_cli", ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", host)
+
+    def load(home):
+        host.get_hermes_home = lambda: home
+        return LCMConfig.from_env()
+
+    profile = load(profile_home)
+    assert profile.threshold_full_sweep_enabled is True
+    assert profile.config_sources["threshold_full_sweep_enabled"] == "config_yaml:lcm.threshold_full_sweep_enabled"
+    assert profile.ignored_config_yaml_lcm_keys == []
+    assert load(launch_home).threshold_full_sweep_enabled is False
+    invalid = load(invalid_home)
+    assert invalid.threshold_full_sweep_enabled is False
+    assert any("threshold_full_sweep_enabled" in warning for warning in invalid.config_source_warnings)
+
+    monkeypatch.setenv("LCM_THRESHOLD_FULL_SWEEP_ENABLED", "false")
+    assert load(profile_home).threshold_full_sweep_enabled is False
 
 
 def test_lcm_status_does_not_report_invalid_env_as_effective_source(tmp_path, monkeypatch):
