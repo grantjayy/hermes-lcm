@@ -16,6 +16,7 @@ lifecycle) through normal attribute lookup. ``LCMEngine`` mixes this in ahead of
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from typing import Any, Dict, List, Optional
 import hashlib
@@ -29,7 +30,7 @@ from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 logger = logging.getLogger(__name__)
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
-_THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
+_THRESHOLD_FULL_SWEEP_MAX_SECONDS = 300.0
 
 
 def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
@@ -551,12 +552,15 @@ class CompactionMixin:
             and estimated_active_tokens >= self.threshold_tokens
         )
         sweep_deadline = time.monotonic() + _THRESHOLD_FULL_SWEEP_MAX_SECONDS
+        # A sweep drains the whole backlog, so it uses the largest allowed chunk.
+        # Chunks that shrink with the backlog would only add summary calls.
+        sweep_chunk_tokens = self._working_leaf_chunk_tokens(sys.maxsize)
         configured_sweep_target = int(self._config.summary_prefix_target_tokens)
         sweep_target_tokens = max(
             1,
             configured_sweep_target
             if configured_sweep_target > 0
-            else int(self._config.leaf_chunk_tokens),
+            else sweep_chunk_tokens,
         )
         sweep_summary_prefix_before = (
             self._summary_frontier_tokens() if threshold_full_sweep_active else 0
@@ -742,13 +746,7 @@ class CompactionMixin:
             pressure_candidate_raw = pressure_messages[leading_anchor_count:fresh_tail_start]
             raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
             if threshold_full_sweep_active:
-                working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(
-                    raw_tokens_outside_tail
-                )
-                to_compact = self._select_oldest_leaf_chunk(
-                    candidate_raw,
-                    working_leaf_chunk_tokens,
-                )
+                to_compact = self._select_oldest_leaf_chunk(candidate_raw, sweep_chunk_tokens)
             elif self._config.dynamic_leaf_chunk_enabled:
                 working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
                 if raw_tokens_outside_tail < working_leaf_chunk_tokens and not force_overflow:
@@ -832,6 +830,17 @@ class CompactionMixin:
                         )
                         break
                     raise
+                # Level 3 is a raw cut, not a summary. The first pass may need it
+                # to get under the threshold; a later pass only adds headroom, so
+                # keeping the messages is better than replacing them with a cut.
+                if threshold_full_sweep_active and leaf_compacted_this_turn and _level == 3:
+                    sweep_stop_reason = "leaf_summary_error"
+                    logger.warning(
+                        "LCM threshold full sweep stopped after %d persisted leaf pass(es): "
+                        "summarization failed, so the remaining history stays raw",
+                        leaf_passes,
+                    )
+                    break
             compacted_summary_ids = {id(message) for message in compacted_chunk}
             compacted_positions = [
                 idx for idx, message in enumerate(selected_raw_chunk) if id(message) in compacted_summary_ids

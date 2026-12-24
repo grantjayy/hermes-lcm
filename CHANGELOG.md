@@ -10,9 +10,20 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   `LCM slow tool call running` (the calling thread's stack and other plugin
   threads at the 3-second mark) and `LCM slow tool call done` (total, ingest
   and handler time). Neither holds tool arguments or message text.
+- `lcm.threshold_full_sweep_enabled` in `config.yaml` turns on the threshold full
+  sweep for one profile. LCM now reads its `config.yaml` settings from the profile
+  that loads it, also when one gateway process serves several profiles.
+
+### Changed
+
+- A threshold full sweep has 300 seconds instead of 120, and always uses the
+  largest leaf chunk. At 120 seconds it stopped after a few chunks and left most
+  of a long history raw.
 
 ### Fixed
 
+- A threshold full sweep no longer replaces history with a raw cut when a later
+  summary fails. It now stops and keeps those messages.
 - A subagent now gets its own context window and compaction threshold. LCM
   dropped the host's `update_model` call on a subagent's own new engine, so the
   threshold stayed 0. The subagent never compacted before the provider refused
