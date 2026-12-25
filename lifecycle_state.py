@@ -755,6 +755,7 @@ class LifecycleStateStore:
         *,
         protected_session_ids: set[str] | list[str] | tuple[str, ...] | None = None,
         max_age_hours: float | None = None,
+        wait_for_writer: bool = True,
     ) -> int:
         """Delete lifecycle rows for sessions with no stored data.
 
@@ -770,6 +771,9 @@ class LifecycleStateStore:
                 (typically the actively-bound engine session).
             max_age_hours: Only delete rows older than this many hours.
                 ``None`` means delete all eligible rows regardless of age.
+            wait_for_writer: When False and another connection holds the write
+                lock, raise ``sqlite3.OperationalError`` at once instead of
+                waiting for the busy timeout.
 
         Returns:
             Number of rows deleted.
@@ -808,7 +812,13 @@ class LifecycleStateStore:
         if not eligible_conversation_ids():
             return 0
 
-        conn.execute("BEGIN IMMEDIATE")
+        busy_timeout_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        try:
+            if not wait_for_writer:
+                conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("BEGIN IMMEDIATE")
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         try:
             # Select again under the write lock: another connection may have
             # stored data for, or rebound, a session since the first read.

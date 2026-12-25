@@ -2355,6 +2355,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 deleted = self._lifecycle.prune_empty_sessions(
                     protected_session_ids=protected,
                     max_age_hours=max_age,
+                    # Hosts bind on their event loop. When another writer is
+                    # active, leave the rows for a later bind.
+                    wait_for_writer=False,
                 )
             except Exception:
                 deleted = 0

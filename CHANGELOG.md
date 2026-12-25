@@ -27,7 +27,7 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   a message index while it held the write lock. On a large database this blocked
   the host's event loop for tens of seconds. The cleanup now looks up only the
   sessions in the lifecycle table, and takes the write lock only when it has rows
-  to delete.
+  to delete. When another writer is active, it leaves the rows for a later bind.
 - Compaction no longer drops a tool result from the active context. A leaf chunk
   could end between a tool call and its result. The result then had no call, so
   LCM removed it before any summary had seen it. This also happened without the
