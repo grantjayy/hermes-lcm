@@ -380,6 +380,18 @@ class _SessionEndEvidence:
 
 
 @dataclass(frozen=True)
+class _UnsavedIngest:
+    """An ingest whose save failed after reconciliation selected its messages."""
+
+    store: MessageStore
+    session_id: str
+    conversation_id: str
+    messages: list[dict[str, Any]]
+    # A session-end flush puts the ingest position back when it ends.
+    from_session_end: bool = False
+
+
+@dataclass(frozen=True)
 class _NativeSaveAttempt:
     ticket: object
     generation: int
@@ -969,6 +981,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # that are genuinely new.  _ingest_messages consumes and clears this on
         # the same call.
         self._reconcile_multiset_persist_indices: list[int] | None = None
+        self._unsaved_ingest: _UnsavedIngest | None = None
         self._last_ingest_reconciliation: Dict[str, Any] = {
             "action": "none",
             "reason": "not run",
@@ -4248,6 +4261,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     # the conversation with the compacted list. The flush stores
                     # what is missing, but the ingest position must keep
                     # describing the list that the host continues with.
+                    self._finish_unsaved_ingest(messages)
                     cursor_before_flush = self._ingest_cursor
                     needs_reconcile_before_flush = self._ingest_cursor_needs_reconcile
                     returned_list_before_flush = getattr(self, "_ingest_cursor_list_identities", None)
@@ -4269,6 +4283,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         self._ingest_cursor = cursor_before_flush
                         self._ingest_cursor_needs_reconcile = needs_reconcile_before_flush
                         self._ingest_cursor_list_identities = returned_list_before_flush
+                        if self._unsaved_ingest is not None:
+                            self._unsaved_ingest = replace(self._unsaved_ingest, from_session_end=True)
                     raw_ok = False
                     raw_committed = False
                     if raw_completion is not None and binding_matches():
@@ -5805,6 +5821,44 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # session boundary. A detached/cancelled worker result is not enough.
         self._session_end_compaction_pending = native_attempt, proof
 
+    def _finish_unsaved_ingest(self, messages: List[Dict[str, Any]]) -> None:
+        """Do an ingest whose save failed again, before one with a longer history.
+
+        Reconciliation compares a history with the stored rows. Once the history
+        has grown, a later tool call that reuses an id can make a new message look
+        stored, or a stored one look new. Ingesting the shorter history first gives
+        the result that the failed save would have given. A history that does not
+        start with the same messages is compared with the stored rows as a whole.
+        """
+        unsaved, self._unsaved_ingest = self._unsaved_ingest, None
+        if (
+            unsaved is None
+            or not self._ingest_cursor_needs_reconcile
+            or unsaved.store is not self._store
+            or (unsaved.session_id, unsaved.conversation_id) != (self._session_id, self._conversation_id)
+            or not self._history_starts_with(messages, unsaved.messages)
+        ):
+            return
+        position = self._ingest_cursor, getattr(self, "_ingest_cursor_list_identities", None)
+        try:
+            self._ingest_messages(unsaved.messages)
+        except BaseException:
+            if self._unsaved_ingest is not None:
+                self._unsaved_ingest = unsaved
+            raise
+        if unsaved.from_session_end:
+            self._ingest_cursor, self._ingest_cursor_list_identities = position
+            self._ingest_cursor_needs_reconcile = True
+
+    def _history_starts_with(
+        self, messages: List[Dict[str, Any]], prefix: List[Dict[str, Any]],
+    ) -> bool:
+        return len(messages) >= len(prefix) and all(
+            self._message_replay_identity(message) == self._message_replay_identity(earlier)
+            and _normalize_observed_at(message.get("timestamp")) == _normalize_observed_at(earlier.get("timestamp"))
+            for message, earlier in zip(messages, prefix)
+        )
+
     def _ingest_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -5840,6 +5894,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             return self._redact_active_replay_messages(messages)
 
+        self._finish_unsaved_ingest(messages)
+        history = list(messages)
         n = len(messages)
         persisted_prefix_len = self._persisted_prefix_len(messages)
         self._verify_ingest_cursor_against_returned_list(messages, persisted_prefix_len)
@@ -6241,13 +6297,24 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         expected_text = tuple(map(_save_text, protected_messages)) if n <= _SAVE_EVIDENCE_LIMIT else ()
         host_metadata = tuple(_save_host_metadata(msg) if msg.get("_db_persisted") is True else None
                               for msg in protected_messages) if expected_text else ()
-        store_ids = store._append_protected_batch(
-            session_id,
-            protected_messages,
-            estimates,
-            source=self._session_platform,
-            conversation_id=conversation_id,
-        )
+        try:
+            store_ids = store._append_protected_batch(
+                session_id,
+                protected_messages,
+                estimates,
+                source=self._session_platform,
+                conversation_id=conversation_id,
+            )
+        except BaseException:
+            if pending_persist_indices is not None:
+                # The selection is used up and the cursor is still 0. Without a
+                # new one, the next ingest would store the whole history again.
+                self._ingest_cursor_needs_reconcile = True
+                self._unsaved_ingest = _UnsavedIngest(
+                    store, session_id, conversation_id,
+                    self._copy_active_replay_messages_preserving_generated_ids(history),
+                )
+            raise
         self._remember_session_end_append(
             store, session_id, conversation_id, messages, active_replay_messages,
             expected_text, host_metadata, store_ids, cursor,

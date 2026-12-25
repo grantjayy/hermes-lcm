@@ -28,6 +28,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   later write failed at once, also when no other writer was active, and each
   failed compaction ended its turn. The message store and the summary DAG now
   roll back a failed write.
+- A failed save after a resume no longer makes the next save store the whole
+  history again. When a resumed history is not in stored order, LCM selects the
+  messages that are new. It forgot that selection when their save failed, for
+  example with `database is locked`. The next save now finishes the failed one first.
 - `/lcm doctor clean apply` no longer deletes summaries of a session from an
   earlier cleanup when a save fails while it runs. The rollback of that save
   brought back the earlier list of sessions.

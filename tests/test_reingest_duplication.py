@@ -12,7 +12,10 @@ The fixture is synthetic and scrubbed; it keeps only those structural features.
 """
 
 import json
+import sqlite3
 from pathlib import Path
+
+import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -407,5 +410,156 @@ def test_replay_without_host_timestamps_loses_nothing_and_repeats_no_provider_ro
         assert [c.strip() for c in _contents(engine, role="user")].count("ok") >= 2
         stored_contents = {(row["role"], (row["content"] or "").strip()) for row in _rows(engine)}
         assert all((m["role"], (m.get("content") or "").strip()) in stored_contents for m in replay)
+    finally:
+        _close(engine)
+
+
+# -- k. the save of the new messages fails ------------------------------------
+
+
+def _compress(engine: LCMEngine, messages: list[dict]) -> None:
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        engine.compress(messages)
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+@pytest.mark.parametrize(
+    "failing_save",
+    [LCMEngine.should_compress_preflight, LCMEngine.ingest, _compress],
+    ids=["turn start", "turn end", "compaction"],
+)
+def test_failed_save_does_not_make_the_next_one_store_the_history_again(tmp_path, failing_save, failures):
+    data = _fixture()
+    seeded = _seed(tmp_path, _stored_with_earlier_replay())
+    messages = _copy(data["replay"]) + [{"role": "user", "content": "new question"}]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._store.connection.execute("PRAGMA busy_timeout=0")
+        other_writer = sqlite3.connect(tmp_path / "lcm.db", isolation_level=None)
+        other_writer.execute("BEGIN IMMEDIATE")
+        for _ in range(failures):
+            failing_save(engine, _copy(messages))
+        other_writer.close()
+        assert engine._store.get_session_count(SESSION_ID) == seeded
+
+        messages.append({"role": "assistant", "content": "new answer"})
+        engine.ingest(_copy(messages))
+        messages.append({"role": "user", "content": "next question"})
+        engine.ingest(_copy(messages))
+
+        assert _contents(engine)[seeded:] == ["new question", "new answer", "next question"]
+    finally:
+        _close(engine)
+
+
+def _fail_save(engine: LCMEngine, tmp_path: Path, messages: list[dict]) -> None:
+    engine._store.connection.execute("PRAGMA busy_timeout=0")
+    other_writer = sqlite3.connect(tmp_path / "lcm.db", isolation_level=None)
+    other_writer.execute("BEGIN IMMEDIATE")
+    engine.ingest(_copy(messages))
+    other_writer.close()
+    assert engine.get_status()["consecutive_ingest_failures"] == 1
+
+
+def _tool_round(stored: list[dict], *, text: str, result: str) -> list[dict]:
+    """A new call that repeats the id and arguments of the first stored call."""
+    call = next(m for m in _copy(stored) if m.get("tool_calls"))
+    call["tool_calls"] = call["tool_calls"][:1]
+    call.update(content=text, timestamp=1_796_000_001.0)
+    return [
+        call,
+        {
+            "role": "tool",
+            "tool_call_id": call["tool_calls"][0]["id"],
+            "content": result,
+            "timestamp": 1_796_000_002.0,
+        },
+    ]
+
+
+def test_reused_call_id_after_a_failed_save_repeats_no_stored_row(tmp_path):
+    messages = _copy(_fixture()["stored"][:4])
+    stored = _copy(messages)
+    stored[0]["content"] += " "  # the resumed history does not line up
+    seeded = _seed(tmp_path, stored)
+    messages.append({"role": "user", "content": "new question", "timestamp": 1_796_000_000.0})
+
+    engine = _replay_engine(tmp_path)
+    try:
+        _fail_save(engine, tmp_path, messages)
+        engine.ingest(messages + _tool_round(stored, text="look again", result="another result"))
+
+        assert _contents(engine)[seeded:] == ["new question", "look again", "another result"]
+    finally:
+        _close(engine)
+
+
+def test_reused_call_id_after_a_failed_save_loses_no_new_row(tmp_path):
+    stored = _copy(_fixture()["stored"][:11])
+    result = next(m["content"] for m in stored if m["role"] == "tool")
+    seeded = _seed(tmp_path, stored)
+    # A compaction took the user messages and the first call out of the history.
+    call, answer = _tool_round(stored, text="check again", result=result)
+    messages = [_summary_scaffold()] + stored[5:] + [call]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        _fail_save(engine, tmp_path, messages)
+        engine.ingest(_copy(messages) + [answer])
+
+        assert _contents(engine)[seeded:] == ["check again", result]
+    finally:
+        _close(engine)
+
+
+@pytest.mark.parametrize("change", ["stored by another engine", "sent again", "edited"])
+def test_changed_history_after_a_failed_save_is_compared_again(tmp_path, change):
+    data = _fixture()
+    seeded = _seed(tmp_path, _stored_with_earlier_replay())
+    messages = _copy(data["replay"]) + [{"role": "user", "content": "new question", "timestamp": 1_796_000_000.0}]
+
+    engine = _replay_engine(tmp_path)
+    try:
+        _fail_save(engine, tmp_path, messages)
+        if change == "stored by another engine":
+            sibling = _replay_engine(tmp_path)
+            sibling.ingest(_copy(messages))
+            _close(sibling)
+        elif change == "sent again":
+            # Same text as a stored message. Only the timestamp shows that it is new.
+            again = next(i for i, m in enumerate(messages) if m["content"] == "final question")
+            messages[again]["timestamp"] = 1_796_000_001.0
+        else:
+            messages[-1]["content"] = "edited question"
+        engine.ingest(_copy(messages))
+
+        assert _contents(engine)[seeded:] == {
+            "stored by another engine": ["new question"],
+            "sent again": ["final question", "new question"],
+            "edited": ["edited question"],
+        }[change]
+    finally:
+        _close(engine)
+
+
+def test_failed_session_end_save_does_not_repeat_rows_past_its_list(tmp_path):
+    """The host can end a session with a list that stops before the last stored row."""
+    data = _fixture()
+    seeded = _seed(tmp_path, data["stored"])
+    ended = [_summary_scaffold()] + _copy(data["stored"][5:12])
+    ended.insert(-1, {"role": "user", "content": "notification", "timestamp": 1_795_000_000.5})
+
+    engine = _replay_engine(tmp_path)
+    try:
+        engine._store.connection.execute("PRAGMA busy_timeout=0")
+        other_writer = sqlite3.connect(tmp_path / "lcm.db", isolation_level=None)
+        other_writer.execute("BEGIN IMMEDIATE")
+        assert engine.on_session_end(SESSION_ID, _copy(ended)).reason == "sqlite_locked"
+        other_writer.close()
+
+        engine.ingest(ended + _copy(data["stored"][12:]) + [{"role": "user", "content": "next question"}])
+
+        assert _contents(engine)[seeded:] == ["notification", "next question"]
     finally:
         _close(engine)
