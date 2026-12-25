@@ -22,6 +22,12 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Binding a session no longer scans the whole message store. Once the lifecycle
+  table passed `empty_lifecycle_gc_threshold` rows, every bind read every entry of
+  a message index while it held the write lock. On a large database this blocked
+  the host's event loop for tens of seconds. The cleanup now looks up only the
+  sessions in the lifecycle table, and takes the write lock only when it has rows
+  to delete.
 - Compaction no longer drops a tool result from the active context. A leaf chunk
   could end between a tool call and its result. The result then had no call, so
   LCM removed it before any summary had seen it. This also happened without the

@@ -3613,6 +3613,98 @@ class TestLifecycleStateStore:
         assert deleted == 0
         state.close()
 
+    def test_prune_empty_sessions_preserves_row_whose_finalized_session_has_data(
+        self, tmp_path, private_umask
+    ):
+        db_path = tmp_path / "prune-finalized.db"
+        state = LifecycleStateStore(db_path)
+        store = MessageStore(db_path)
+        store.append("old-session", {"role": "user", "content": "hello"}, source="cli")
+        state.bind_session("old-session", conversation_id="conv")
+        state.finalize_session("conv", "old-session", 0)
+        state.bind_session("new-session", conversation_id="conv")
+        row = state.get_by_conversation("conv")
+        assert row is not None
+        assert row.current_session_id == "new-session"
+        assert row.last_finalized_session_id == "old-session"
+
+        assert state.prune_empty_sessions() == 0
+        assert state.row_count() == 1
+        state.close()
+
+    def test_prune_empty_sessions_cost_does_not_grow_with_the_message_store(
+        self, tmp_path, private_umask
+    ):
+        def ticks(message_count: int) -> int:
+            db_path = tmp_path / f"prune-cost-{message_count}.db"
+            state = LifecycleStateStore(db_path)
+            store = MessageStore(db_path)
+            store.append_batch(
+                "live-session",
+                [{"role": "user", "content": f"m{i}"} for i in range(message_count)],
+                source="cli",
+            )
+            state.bind_session("live-session")
+            count = 0
+
+            def tick() -> int:
+                nonlocal count
+                count += 1
+                return 0
+
+            assert state._conn is not None
+            state._conn.set_progress_handler(tick, 100)
+            assert state.prune_empty_sessions() == 0
+            state._conn.set_progress_handler(None, 0)
+            state.close()
+            store.close()
+            return count
+
+        assert ticks(4000) <= ticks(10) + 1
+
+    def test_prune_empty_sessions_takes_no_write_lock_without_candidates(
+        self, tmp_path, private_umask
+    ):
+        db_path = tmp_path / "prune-lock.db"
+        state = LifecycleStateStore(db_path)
+        store = MessageStore(db_path)
+        store.append("live-session", {"role": "user", "content": "hi"}, source="cli")
+        state.bind_session("live-session")
+        assert state._conn is not None
+        state._conn.execute("PRAGMA busy_timeout = 0")
+        writer = sqlite3.connect(db_path, isolation_level=None)
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            assert state.prune_empty_sessions() == 0
+        finally:
+            writer.rollback()
+            writer.close()
+            state.close()
+
+    def test_prune_empty_sessions_keeps_row_that_got_data_before_the_write_lock(
+        self, tmp_path, private_umask
+    ):
+        db_path = tmp_path / "prune-race.db"
+        state = LifecycleStateStore(db_path)
+        store = MessageStore(db_path)
+        state.bind_session("racing-session")
+        state.bind_session("orphan-session")
+        assert state._conn is not None
+
+        def store_message_first(statement: str) -> None:
+            if statement == "BEGIN IMMEDIATE":
+                assert state._conn is not None
+                state._conn.set_trace_callback(None)
+                store.append(
+                    "racing-session", {"role": "user", "content": "hi"}, source="cli"
+                )
+
+        state._conn.set_trace_callback(store_message_first)
+        assert state.prune_empty_sessions() == 1
+        assert state.get_by_conversation("racing-session") is not None
+        assert state.get_by_conversation("orphan-session") is None
+        state.close()
+
 
 class TestDbBootstrapGuards:
     def test_sanitize_fts5_query_preserves_balanced_phrase_quotes(self):
