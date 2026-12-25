@@ -1055,8 +1055,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         }
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
-        # Hermes reads the first flag after compress(), sets the second when it commits the
-        # result, and reads the second just before update_from_response().
+        # Hermes reads the first flag after compress(). It reads the second, which
+        # record_completed_compaction() sets, just before update_from_response().
         self._last_compression_made_progress = False
         self._verify_compaction_cleared_threshold = False
         self._last_compaction_left_room = True
@@ -1591,6 +1591,18 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return self._session_stateless
 
     # -- ContextEngine required methods ------------------------------------
+
+    def record_completed_compaction(
+        self, *, used_fallback: bool = False, feasibility_skip: bool = False
+    ) -> None:
+        """Let the next response confirm a compaction that Hermes or Codex completed.
+
+        Hermes calls this after it commits a result that reported progress, and after a
+        native Codex compaction. An auxiliary thread is left out: its usage does not reach
+        the code that clears the check, so one compaction would confirm all later ones.
+        """
+        if not self._thread_context_stateless():
+            self._verify_compaction_cleared_threshold = True
 
     def update_from_response(self, usage: Dict[str, Any]) -> None:
         if self._thread_context_stateless():

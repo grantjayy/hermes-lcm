@@ -410,12 +410,9 @@ class CompactionMixin:
             # Hermes limits the compactions of one turn. It resets that count only after a
             # compaction that reports progress here and a provider prompt below the threshold.
             # After a compaction that left no room, report none: the next compaction would
-            # follow within a few calls, and that limit is what ends such a loop. An auxiliary
-            # thread reports none, because its usage never reaches the reset of the latch.
+            # follow within a few calls, and that limit is what ends such a loop.
             self._last_compression_made_progress = (
-                self._last_compaction_left_room
-                and not self._thread_context_stateless()
-                and result != messages
+                self._last_compaction_left_room and result != messages
             )
             return result
         except BaseException:

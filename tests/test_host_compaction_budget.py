@@ -36,6 +36,14 @@ class _Host:
         progress = getattr(self.engine, "_last_compression_made_progress", False)
         self.engine.last_prompt_tokens = -1
         if progress:
+            self.record_boundary()
+
+    def record_boundary(self):
+        """Also the whole step of Hermes after a compaction that Codex ran by itself."""
+        record = getattr(type(self.engine), "record_completed_compaction", None)
+        if callable(record):
+            record(self.engine, used_fallback=False)
+        elif hasattr(self.engine, "_verify_compaction_cleared_threshold"):
             self.engine._verify_compaction_cleared_threshold = True
 
     def respond(self, prompt_tokens):
@@ -140,6 +148,16 @@ def test_auxiliary_compaction_leaves_no_open_reset(host, monkeypatch):
     host.respond(ROOMY)
     host.respond(ROOMY)
     assert host.attempts == 1
+
+
+def test_native_codex_compaction_in_a_subagent_leaves_no_open_reset(host, monkeypatch):
+    monkeypatch.setattr(host.engine, "_thread_context_stateless", lambda: True)
+    monkeypatch.setattr(host.engine, "_thread_context_session_id", lambda: "")
+    host.record_boundary()
+    for expected in range(1, 11):
+        host.compact()
+        host.respond(MARGINAL)
+        assert host.attempts == expected
 
 
 def test_session_reset_drops_a_pending_reset(host):
