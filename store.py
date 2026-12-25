@@ -1884,7 +1884,8 @@ class MessageStore:
 
         Used by the backup path's cross-connection flush so callers do not reach
         the private connection. Requires a live connection: a closed store
-        raises, matching direct ``_conn.commit()`` use.
+        raises, matching direct ``_conn.commit()`` use. Waits for a running
+        write, so the flush cannot commit half of its transaction.
         """
         self._conn.commit()
 
@@ -1963,6 +1964,7 @@ for _method_name in (
     "get_time_bounds",
     "search",
     "_search_like",
+    "commit",
     "close",
 ):
     setattr(MessageStore, _method_name, _synchronized(getattr(MessageStore, _method_name)))
