@@ -1,0 +1,92 @@
+"""A write that loses a lock wait must leave its connection usable.
+
+Python opens a transaction before the first INSERT, UPDATE or DELETE. If that
+statement fails and nothing rolls back, the transaction stays open. The next
+read on the connection then pins a snapshot, and after any other commit every
+later write fails at once with SQLITE_BUSY_SNAPSHOT.
+"""
+
+import sqlite3
+
+import pytest
+
+from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.store import MessageStore
+
+
+def _node(summary="summary"):
+    return SummaryNode(session_id="s", summary=summary, source_ids=[1])
+
+
+WRITES = {
+    "add_node": ("dag", lambda dag: dag.add_node(_node())),
+    "reassign_session_nodes": ("dag", lambda dag: dag.reassign_session_nodes("s", "t")),
+    "append": ("store", lambda store: store.append("s", {"role": "user", "content": "new"})),
+    "append_batch": (
+        "store",
+        lambda store: store.append_batch("s", [{"role": "user", "content": "new"}]),
+    ),
+    "reassign_session_messages": (
+        "store",
+        lambda store: store.reassign_session_messages("s", "t"),
+    ),
+    "delete_session_messages": ("store", lambda store: store.delete_session_messages("s")),
+    "gc_externalized_tool_result": (
+        "store",
+        lambda store: store.gc_externalized_tool_result(1, "placeholder"),
+    ),
+    "pin": ("store", lambda store: store.pin(1)),
+    "unpin": ("store", lambda store: store.unpin(1)),
+    "write_metadata_json": ("store", lambda store: store.write_metadata_json(["k"], "{}")),
+}
+
+
+@pytest.fixture
+def lcm(tmp_path):
+    path = tmp_path / "lcm.db"
+    helpers = {"store": MessageStore(path), "dag": SummaryDAG(path)}
+    helpers["store"].append("s", {"role": "tool", "content": "old", "tool_call_id": "c"})
+    helpers["dag"].add_node(_node("old"))
+    for helper in helpers.values():
+        # Fail a contended write now instead of after the 30 second wait.
+        helper.connection.execute("PRAGMA busy_timeout=0")
+    other = sqlite3.connect(path, isolation_level=None)
+    yield helpers, other
+    other.close()
+    for helper in helpers.values():
+        helper.close()
+
+
+@pytest.mark.parametrize("name", WRITES)
+def test_write_works_again_after_a_lost_lock_wait(lcm, name):
+    helpers, other = lcm
+    kind, write = WRITES[name]
+    helper = helpers[kind]
+
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        write(helper)
+    other.execute("COMMIT")
+
+    # A normal read, then a commit from another connection.
+    helper.connection.execute("SELECT COUNT(*) FROM messages").fetchall()
+    other.execute("INSERT INTO metadata(key, value) VALUES('other', '1')")
+
+    write(helper)
+
+    # The retry is committed: the other connection can write straight away.
+    other.execute("UPDATE metadata SET value = '2' WHERE key = 'other'")
+
+
+def test_failed_archive_step_undoes_the_tool_result_rewrite(lcm):
+    helpers, _other = lcm
+    store = helpers["store"]
+
+    def fail(_conn, _store_id):
+        raise RuntimeError("archive failed")
+
+    with pytest.raises(RuntimeError, match="archive failed"):
+        store.gc_externalized_tool_result(1, "placeholder", before_commit=fail)
+    store.append("s", {"role": "user", "content": "next"})
+
+    assert store.get(1)["content"] == "old"

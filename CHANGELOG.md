@@ -22,6 +22,12 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- One lost lock wait no longer blocks every later summary of a process. A write
+  that failed with `database is locked` left its transaction open on the shared
+  connection. After the next read and any commit from another connection, each
+  later write failed at once, also when no other writer was active, and each
+  failed compaction ended its turn. The message store and the summary DAG now
+  roll back a failed write.
 - Startup no longer mistakes a message that another process saves at that moment
   for a damaged search index. LCM counted the messages and the indexed documents
   in two statements, so a row committed in between made the counts differ. It
