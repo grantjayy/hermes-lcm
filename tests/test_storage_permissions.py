@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-import threading
 from types import SimpleNamespace
 
 import pytest
@@ -397,7 +396,7 @@ def test_maintenance_creates_private_backups_and_replaces_existing_slot(tmp_path
 
     engine = SimpleNamespace(
         _store=store,
-        _dag=SimpleNamespace(_conn=store.connection, _db_lock=threading.RLock()),
+        _dag=SimpleNamespace(_conn=store.connection),
         _lifecycle=None,
         backup_dir=lambda: backup_dir,
         rotate_backup_path=lambda: rotate_path,
@@ -433,7 +432,7 @@ def test_maintenance_backups_work_without_fchmod(tmp_path, monkeypatch, operatio
     rotate_path = backup_dir / "rotate-latest.sqlite3"
     engine = SimpleNamespace(
         _store=store,
-        _dag=SimpleNamespace(_conn=store.connection, _db_lock=threading.RLock()),
+        _dag=SimpleNamespace(_conn=store.connection),
         _lifecycle=None,
         backup_dir=lambda: backup_dir,
         rotate_backup_path=lambda: rotate_path,
@@ -483,7 +482,7 @@ def test_maintenance_rejects_symlinked_backup_directory_before_chmod(
     rotate_path = backup_dir / "rotate-latest.sqlite3"
     engine = SimpleNamespace(
         _store=store,
-        _dag=SimpleNamespace(_conn=store.connection, _db_lock=threading.RLock()),
+        _dag=SimpleNamespace(_conn=store.connection),
         _lifecycle=None,
         backup_dir=lambda: backup_dir,
         rotate_backup_path=lambda: rotate_path,
@@ -517,7 +516,7 @@ def test_rotate_backup_failure_preserves_existing_atomic_slot(tmp_path, monkeypa
     rotate_path.chmod(rolling_slot_mode)
     engine = SimpleNamespace(
         _store=store,
-        _dag=SimpleNamespace(_conn=store.connection, _db_lock=threading.RLock()),
+        _dag=SimpleNamespace(_conn=store.connection),
         _lifecycle=None,
         rotate_backup_path=lambda: rotate_path,
     )
@@ -560,7 +559,7 @@ def test_rotate_backup_refuses_loose_slot_without_lock_safe_chmod(tmp_path, monk
             artifact.chmod(mode)
         engine = SimpleNamespace(
             _store=store,
-            _dag=SimpleNamespace(_conn=store.connection, _db_lock=threading.RLock()),
+            _dag=SimpleNamespace(_conn=store.connection),
             _lifecycle=None,
             rotate_backup_path=lambda: rotate_path,
         )
@@ -590,7 +589,7 @@ def test_timestamped_backup_flush_failure_leaves_no_empty_artifact(tmp_path, mon
     backup_dir = tmp_path / "backups"
     engine = SimpleNamespace(
         _store=store,
-        _dag=SimpleNamespace(_conn=store.connection, _db_lock=threading.RLock()),
+        _dag=SimpleNamespace(_conn=store.connection),
         _lifecycle=None,
         backup_dir=lambda: backup_dir,
     )

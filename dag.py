@@ -50,6 +50,7 @@ from .search_query import (
     should_apply_directness_rank_adjustment,
 )
 from .store import _normalize_source_value, _UNKNOWN_SOURCE, _legacy_blank_source_clause
+from .sqlite_util import _write_transaction
 
 
 logger = logging.getLogger(__name__)
@@ -246,11 +247,7 @@ class SummaryDAG:
 
     def add_node(self, node: SummaryNode) -> int:
         """Insert a summary node and return its node_id."""
-        # The connection context rolls back a failed INSERT. Without that, the
-        # implicit transaction stays open on this shared connection, the next
-        # read pins an old snapshot, and every later write fails at once with
-        # SQLITE_BUSY_SNAPSHOT, also when no other writer is active.
-        with self._db_lock, self._conn:
+        with self._db_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 """INSERT INTO summary_nodes
                    (session_id, depth, summary, token_count, source_token_count,
@@ -397,7 +394,7 @@ class SummaryDAG:
         Used for /new carry-over where retained summaries should become part of
         the fresh session while preserving node IDs and node-to-node links.
         """
-        with self._db_lock, self._conn:
+        with self._db_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 "UPDATE summary_nodes SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),

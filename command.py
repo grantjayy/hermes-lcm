@@ -991,11 +991,8 @@ def _doctor_repair_apply_text(engine) -> str:
 
     conn = engine._store.connection
     try:
-        # Sibling engines save on this connection. Keep them out of the repair
-        # transactions: their commit or rollback would end one half-way.
-        with engine._store._write_lock:
-            messages_result = repair_external_content_fts(conn, build_message_fts_spec())
-            nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
+        messages_result = repair_external_content_fts(conn, build_message_fts_spec())
+        nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor repair apply",
@@ -2014,11 +2011,7 @@ def _doctor_clean_apply_text(engine) -> str:
 
     session_ids = {item["session_id"] for item in candidates}
     try:
-        # Sibling engines save on the connection that this transaction uses.
-        # Their commit or rollback would end it half-way, and a rollback would
-        # also bring back an older list of sessions to delete.
-        with engine._store._write_lock:
-            deleted = _delete_clean_candidates_atomically(engine, session_ids)
+        deleted = _delete_clean_candidates_atomically(engine, session_ids)
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor clean apply",

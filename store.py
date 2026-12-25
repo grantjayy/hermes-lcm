@@ -57,6 +57,7 @@ from .message_content import normalize_content_value as _normalize_content_value
 from .sqlite_util import (
     _prepare_private_sqlite_file,
     _restrict_existing_sqlite_artifacts,
+    _write_transaction,
 )
 from .tokens import count_message_tokens
 
@@ -546,7 +547,7 @@ class MessageStore:
         observed_at = _normalize_observed_at(msg.get("timestamp"))
         ingested_at = time.time()
 
-        with self._write_lock, self._conn:
+        with self._write_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 """INSERT INTO messages
                    (session_id, source, conversation_id, role, content, tool_call_id, tool_calls,
@@ -644,7 +645,7 @@ class MessageStore:
         """Move all persisted messages from one session_id to another."""
         if not old_session_id or not new_session_id or old_session_id == new_session_id:
             return 0
-        with self._write_lock, self._conn:
+        with self._write_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 "UPDATE messages SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
@@ -653,7 +654,7 @@ class MessageStore:
 
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
-        with self._write_lock, self._conn:
+        with self._write_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
@@ -676,7 +677,7 @@ class MessageStore:
         later batch archive would slice the new (short) content at the old chunk
         offsets, returning a garbled fragment (F2).
         """
-        with self._write_lock, self._conn:
+        with self._write_lock:
             row = self._conn.execute(
                 "SELECT role, pinned, content, tool_call_id FROM messages WHERE store_id = ?",
                 (store_id,),
@@ -693,24 +694,25 @@ class MessageStore:
                     "tool_call_id": tool_call_id,
                 }
             )
-            self._conn.execute(
-                "UPDATE messages SET content = ?, token_estimate = ? WHERE store_id = ?",
-                (placeholder, placeholder_tokens, store_id),
-            )
-            if before_commit is not None:
-                before_commit(self._conn, store_id)
-        return True
+            with _write_transaction(self._conn):
+                self._conn.execute(
+                    "UPDATE messages SET content = ?, token_estimate = ? WHERE store_id = ?",
+                    (placeholder, placeholder_tokens, store_id),
+                )
+                if before_commit is not None:
+                    before_commit(self._conn, store_id)
+            return True
 
     def pin(self, store_id: int) -> None:
 
         """Mark a message as pinned (protected from pruning)."""
-        with self._write_lock, self._conn:
+        with self._write_lock, _write_transaction(self._conn):
             self._conn.execute(
                 "UPDATE messages SET pinned = 1 WHERE store_id = ?", (store_id,)
             )
 
     def unpin(self, store_id: int) -> None:
-        with self._write_lock, self._conn:
+        with self._write_lock, _write_transaction(self._conn):
             self._conn.execute(
                 "UPDATE messages SET pinned = 0 WHERE store_id = ?", (store_id,)
             )
@@ -1213,25 +1215,28 @@ class MessageStore:
         conn = self._conn
         if conn is None:
             return False
-        wrote = False
-        with self._write_lock, conn:
-            for key in keys:
-                if skip_unchanged:
-                    existing = conn.execute(
+        with self._write_lock:
+            if skip_unchanged:
+                keys = [
+                    key
+                    for key in keys
+                    if conn.execute(
                         "SELECT value FROM metadata WHERE key = ?", (key,)
                     ).fetchone()
-                    if existing is not None and existing[0] == serialized:
-                        continue
-                conn.execute(
+                    != (serialized,)
+                ]
+            if not keys:
+                return False
+            with _write_transaction(conn):
+                conn.executemany(
                     """
                     INSERT INTO metadata(key, value)
                     VALUES(?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value
                     """,
-                    (key, serialized),
+                    [(key, serialized) for key in keys],
                 )
-                wrote = True
-        return wrote
+        return True
 
     # -- Compaction telemetry ------------------------------------------------
 
@@ -1884,8 +1889,7 @@ class MessageStore:
 
         Used by the backup path's cross-connection flush so callers do not reach
         the private connection. Requires a live connection: a closed store
-        raises, matching direct ``_conn.commit()`` use. Waits for a running
-        write, so the flush cannot commit half of its transaction.
+        raises, matching direct ``_conn.commit()`` use.
         """
         self._conn.commit()
 
@@ -1964,7 +1968,6 @@ for _method_name in (
     "get_time_bounds",
     "search",
     "_search_like",
-    "commit",
     "close",
 ):
     setattr(MessageStore, _method_name, _synchronized(getattr(MessageStore, _method_name)))

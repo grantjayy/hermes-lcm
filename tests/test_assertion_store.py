@@ -618,7 +618,7 @@ def test_backup_restore_and_rotation_include_same_db_assertions(assertion_db, tm
     backup_dir = tmp_path / "backups"
     engine = SimpleNamespace(
         _store=messages,
-        _dag=SimpleNamespace(_conn=messages._conn, _db_lock=threading.RLock()),
+        _dag=SimpleNamespace(_conn=messages._conn),
         _lifecycle=None,
         _assertions=assertions,
         backup_dir=lambda: backup_dir,
@@ -672,7 +672,7 @@ def test_maintenance_flush_waits_for_atomic_assertion_publication(
     monkeypatch.setattr(assertions, "_begin_write", paused_begin_write)
     engine = SimpleNamespace(
         _store=messages,
-        _dag=SimpleNamespace(_conn=messages._conn, _db_lock=threading.RLock()),
+        _dag=SimpleNamespace(_conn=messages._conn),
         _lifecycle=None,
         _assertions=assertions,
     )

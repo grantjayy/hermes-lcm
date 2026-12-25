@@ -28,10 +28,6 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   later write failed at once, also when no other writer was active, and each
   failed compaction ended its turn. The message store and the summary DAG now
   roll back a failed write.
-- `/lcm backup`, `/lcm doctor clean apply` and `/lcm doctor repair apply` now wait
-  for a running save, and saves wait for them. They share one connection, so a
-  save in between could commit half of a cleanup, and a backup could keep half of
-  a batch that then failed.
 - Startup no longer mistakes a message that another process saves at that moment
   for a damaged search index. LCM counted the messages and the indexed documents
   in two statements, so a row committed in between made the counts differ. It
