@@ -408,6 +408,73 @@ def test_negative_interval_never_checks_on_startup(tmp_path, monkeypatch, integr
     conn.close()
 
 
+def test_startup_ignores_rows_that_another_process_commits_during_the_check(
+    tmp_path, monkeypatch, integrity_calls
+):
+    """A concurrent insert must not look like a lagging index at startup.
+
+    It used to start the deep check inside the write transaction, which blocked
+    every other writer of a large database for minutes.
+    """
+    from hermes_lcm.store import MessageStore, build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "-1")
+    db_path = str(tmp_path / "concurrent-insert.db")
+    MessageStore(db_path).close()
+    other = sqlite3.connect(db_path, timeout=0)
+
+    class ConnectionWithConcurrentWriter(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "docsize" in sql and "COUNT(*)" in sql and not self.in_transaction:
+                other.execute(
+                    "INSERT INTO messages(session_id, role, content, timestamp) "
+                    "VALUES('other', 'user', 'concurrent row', 1)"
+                )
+                other.commit()
+            return super().execute(sql, *args)
+
+    conn = sqlite3.connect(db_path, factory=ConnectionWithConcurrentWriter)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    integrity_calls.clear()
+    try:
+        ensure_external_content_fts(conn, build_message_fts_spec())
+
+        inserted = other.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        assert inserted > 0
+        assert integrity_calls == []
+        assert "BEGIN IMMEDIATE" not in statements
+    finally:
+        conn.close()
+        other.close()
+
+
+def test_startup_rechecks_under_the_write_lock_without_a_deep_check(
+    tmp_path, monkeypatch, integrity_calls
+):
+    """A mismatch that is gone once startup owns the writer needs no deep check."""
+    monkeypatch.setenv(INTERVAL_ENV, "-1")
+    conn = _make_conn(tmp_path)
+    spec = _spec()
+    ensure_external_content_fts(conn, spec)
+    conn.commit()
+    integrity_calls.clear()
+    real = db_bootstrap._fts_needs_rebuild_structural
+    seen_by_startup = iter([False, True])
+
+    def transient_mismatch(conn_arg, spec_arg):
+        return next(seen_by_startup, None) or real(conn_arg, spec_arg)
+
+    monkeypatch.setattr(db_bootstrap, "_fts_needs_rebuild_structural", transient_mismatch)
+
+    result = db_bootstrap.repair_external_content_fts(conn, spec, throttle=True)
+
+    assert next(seen_by_startup, None) is None
+    assert result["rebuilt"] is False
+    assert integrity_calls == []
+    conn.close()
+
+
 def test_structural_mismatch_rebuilds_despite_fresh_marker(tmp_path, monkeypatch, integrity_calls):
     monkeypatch.setenv(INTERVAL_ENV, "24")
     conn = _make_conn(tmp_path)

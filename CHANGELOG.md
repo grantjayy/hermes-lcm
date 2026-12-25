@@ -22,6 +22,14 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Startup no longer mistakes a message that another process saves at that moment
+  for a damaged search index. LCM counted the messages and the indexed documents
+  in two statements, so a row committed in between made the counts differ. It
+  then ran the full index check while it held the write lock, even with
+  `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS=-1`. On a large database this blocked
+  every other process for minutes, and their saves failed with `database is
+  locked`. Both counts now come from one statement, and startup no longer runs a
+  check that the interval skips.
 - A long turn no longer stops compacting after `compression.max_attempts`
   compactions. Hermes resets that count after a compaction that worked, but LCM
   never reported one, so every compaction of the turn counted. The context then
