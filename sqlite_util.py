@@ -208,6 +208,34 @@ def _prepare_private_sqlite_file(path: Path) -> None:
         os.close(directory_fd)
 
 
+@contextmanager
+def _write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Commit the enclosed write, or roll it back if it fails.
+
+    Without the rollback a failed write leaves its transaction open on a shared
+    connection. The next read then pins an old snapshot, and every later write
+    fails at once with SQLITE_BUSY_SNAPSHOT, also when no other writer is active.
+
+    ``/lcm doctor`` maintenance can already have a transaction open on the same
+    connection. Rolling that back here would undo work this write does not own,
+    so only a transaction that this call opened is rolled back.
+    """
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        owned = True
+    except sqlite3.OperationalError:
+        if not conn.in_transaction:
+            raise
+        owned = False
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        if owned:
+            conn.rollback()
+        raise
+
+
 def _is_sqlite_locked_error(exc: BaseException) -> bool:
     """Return True when an exception chain represents SQLite lock contention."""
     seen: set[int] = set()

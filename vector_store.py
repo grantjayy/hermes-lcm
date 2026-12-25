@@ -1201,7 +1201,12 @@ class VectorStore:
     def purge_embedding_batch_on_connection(
         conn: sqlite3.Connection, node_ids: Sequence[int | str]
     ) -> int:
-        """Purge one already-bounded node batch in the caller's transaction."""
+        """Purge one already-bounded node batch in the caller's transaction.
+
+        Skips a node that still exists. A sibling rollback on the shared
+        connection can restore a deleted node before this purge runs, and its
+        vectors and backfill state then still belong to it.
+        """
         unique_ids = list(dict.fromkeys(str(node_id) for node_id in node_ids))
         if not unique_ids:
             return 0
@@ -1212,7 +1217,8 @@ class VectorStore:
             for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name IN ("
                 "'lcm_embedding_vectors','lcm_embedding_meta','lcm_embedding_binary',"
-                "'lcm_embedding_profile','lcm_embedding_backfill_inflight')"
+                "'lcm_embedding_profile','lcm_embedding_backfill_inflight',"
+                "'summary_nodes')"
             ).fetchall()
         }
         if not {
@@ -1222,26 +1228,28 @@ class VectorStore:
         } <= tables:
             return 0
         placeholders = ",".join("?" for _ in unique_ids)
+        where = f"embedded_id IN ({placeholders})"
+        if "summary_nodes" in tables:
+            where += (
+                " AND NOT EXISTS (SELECT 1 FROM summary_nodes AS node "
+                "WHERE node.node_id = CAST(embedded_id AS INTEGER))"
+            )
         cur = conn.execute(
-            f"DELETE FROM lcm_embedding_vectors "
-            f"WHERE embedded_id IN ({placeholders})",
+            f"DELETE FROM lcm_embedding_vectors WHERE {where}",
             unique_ids,
         )
         conn.execute(
-            f"DELETE FROM lcm_embedding_meta "
-            f"WHERE embedded_id IN ({placeholders})",
+            f"DELETE FROM lcm_embedding_meta WHERE {where}",
             unique_ids,
         )
         if "lcm_embedding_binary" in tables:
             conn.execute(
-                f"DELETE FROM lcm_embedding_binary "
-                f"WHERE embedded_id IN ({placeholders})",
+                f"DELETE FROM lcm_embedding_binary WHERE {where}",
                 unique_ids,
             )
         if "lcm_embedding_backfill_inflight" in tables:
             conn.execute(
-                f"DELETE FROM lcm_embedding_backfill_inflight "
-                f"WHERE embedded_id IN ({placeholders})",
+                f"DELETE FROM lcm_embedding_backfill_inflight WHERE {where}",
                 unique_ids,
             )
         if cur.rowcount:
@@ -2558,9 +2566,16 @@ class VectorStore:
 
     @staticmethod
     def archive_chunks_for_messages_on_connection(
-        conn: sqlite3.Connection, store_ids: Sequence[int | str]
+        conn: sqlite3.Connection,
+        store_ids: Sequence[int | str],
+        *,
+        deleted_only: bool = False,
     ) -> int:
-        """Archive one already-bounded message batch in the caller's transaction."""
+        """Archive one already-bounded message batch in the caller's transaction.
+
+        ``deleted_only`` skips a message that still exists, for a caller that
+        deleted the messages: a sibling rollback can restore them first.
+        """
         unique_ids = list(dict.fromkeys(int(store_id) for store_id in store_ids))
         if not unique_ids:
             return 0
@@ -2576,9 +2591,15 @@ class VectorStore:
         if not {"lcm_chunk_meta", "lcm_embedding_profile"} <= tables:
             return 0
         placeholders = ",".join("?" for _ in unique_ids)
+        still_deleted = (
+            " AND NOT EXISTS (SELECT 1 FROM messages "
+            "WHERE messages.store_id = lcm_chunk_meta.store_id)"
+            if deleted_only
+            else ""
+        )
         cur = conn.execute(
             f"UPDATE lcm_chunk_meta SET archived = 1 "
-            f"WHERE archived = 0 AND store_id IN ({placeholders})",
+            f"WHERE archived = 0 AND store_id IN ({placeholders}){still_deleted}",
             unique_ids,
         )
         if cur.rowcount:

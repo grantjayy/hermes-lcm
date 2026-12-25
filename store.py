@@ -57,6 +57,7 @@ from .message_content import normalize_content_value as _normalize_content_value
 from .sqlite_util import (
     _prepare_private_sqlite_file,
     _restrict_existing_sqlite_artifacts,
+    _write_transaction,
 )
 from .tokens import count_message_tokens
 
@@ -546,7 +547,7 @@ class MessageStore:
         observed_at = _normalize_observed_at(msg.get("timestamp"))
         ingested_at = time.time()
 
-        with self._write_lock:
+        with self._write_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 """INSERT INTO messages
                    (session_id, source, conversation_id, role, content, tool_call_id, tool_calls,
@@ -570,8 +571,7 @@ class MessageStore:
                     "host_message_timestamp" if observed_at is not None else None,
                 ),
             )
-            self._conn.commit()
-            return cur.lastrowid
+        return cur.lastrowid
 
     def append_batch(self, session_id: str,
                      messages: List[Dict[str, Any]],
@@ -645,24 +645,21 @@ class MessageStore:
         """Move all persisted messages from one session_id to another."""
         if not old_session_id or not new_session_id or old_session_id == new_session_id:
             return 0
-        with self._write_lock:
+        with self._write_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 "UPDATE messages SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
             )
-            self._conn.commit()
-            return cur.rowcount if cur.rowcount is not None else 0
+        return cur.rowcount if cur.rowcount is not None else 0
 
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
-        with self._write_lock:
+        with self._write_lock, _write_transaction(self._conn):
             cur = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?",
                 (session_id,),
             )
-            self._conn.commit()
-            deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+        return cur.rowcount if cur.rowcount is not None else 0
 
     def gc_externalized_tool_result(
         self,
@@ -697,30 +694,28 @@ class MessageStore:
                     "tool_call_id": tool_call_id,
                 }
             )
-            self._conn.execute(
-                "UPDATE messages SET content = ?, token_estimate = ? WHERE store_id = ?",
-                (placeholder, placeholder_tokens, store_id),
-            )
-            if before_commit is not None:
-                before_commit(self._conn, store_id)
-            self._conn.commit()
+            with _write_transaction(self._conn):
+                self._conn.execute(
+                    "UPDATE messages SET content = ?, token_estimate = ? WHERE store_id = ?",
+                    (placeholder, placeholder_tokens, store_id),
+                )
+                if before_commit is not None:
+                    before_commit(self._conn, store_id)
             return True
 
     def pin(self, store_id: int) -> None:
 
         """Mark a message as pinned (protected from pruning)."""
-        with self._write_lock:
+        with self._write_lock, _write_transaction(self._conn):
             self._conn.execute(
                 "UPDATE messages SET pinned = 1 WHERE store_id = ?", (store_id,)
             )
-            self._conn.commit()
 
     def unpin(self, store_id: int) -> None:
-        with self._write_lock:
+        with self._write_lock, _write_transaction(self._conn):
             self._conn.execute(
                 "UPDATE messages SET pinned = 0 WHERE store_id = ?", (store_id,)
             )
-            self._conn.commit()
 
     # -- Read operations ----------------------------------------------------
 
@@ -1220,27 +1215,28 @@ class MessageStore:
         conn = self._conn
         if conn is None:
             return False
-        wrote = False
         with self._write_lock:
-            for key in keys:
-                if skip_unchanged:
-                    existing = conn.execute(
+            if skip_unchanged:
+                keys = [
+                    key
+                    for key in keys
+                    if conn.execute(
                         "SELECT value FROM metadata WHERE key = ?", (key,)
                     ).fetchone()
-                    if existing is not None and existing[0] == serialized:
-                        continue
-                conn.execute(
+                    != (serialized,)
+                ]
+            if not keys:
+                return False
+            with _write_transaction(conn):
+                conn.executemany(
                     """
                     INSERT INTO metadata(key, value)
                     VALUES(?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value
                     """,
-                    (key, serialized),
+                    [(key, serialized) for key in keys],
                 )
-                wrote = True
-            if wrote:
-                conn.commit()
-        return wrote
+        return True
 
     # -- Compaction telemetry ------------------------------------------------
 

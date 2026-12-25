@@ -1864,36 +1864,50 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             "lifecycle_skipped": 0,
         }
 
+    # Sibling engines save on this connection. When one of their saves fails, its
+    # rollback restores the session lists to their last committed state. Each run
+    # has its own tables, so that state can never be the list of another run.
+    run_id = uuid.uuid4().hex
+    scope_table = f"{SummaryDAG.DELETE_SESSION_SCOPE_TABLE}_{run_id}"
+    lifecycle_scope = f"temp_lcm_delete_lifecycle_scope_{run_id}"
     try:
+        # Commit the empty tables, so that such a rollback leaves nothing to
+        # delete instead of a missing table.
         conn.execute("BEGIN IMMEDIATE")
-        SummaryDAG.stage_delete_session_scope(conn, session_ids)
-        scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
-        # Capture the store_ids about to be deleted so their raw-history chunks
-        # can be archived in this same transaction (chunks map to messages by
-        # store_id; a deleted message's chunks must drop from ranking).
+        SummaryDAG.stage_delete_session_scope(conn, (), table=scope_table)
+        conn.execute(
+            f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}("
+            "conversation_id TEXT PRIMARY KEY) WITHOUT ROWID"
+        )
+        conn.commit()
+
+        conn.execute("BEGIN IMMEDIATE")
+        SummaryDAG.stage_delete_session_scope(conn, session_ids, table=scope_table)
+        # Every delete below checks the session list in its own statement. An id
+        # that an earlier statement selected can belong to another session by
+        # then, because a sibling rollback also releases the write lock.
+        #
+        # Keep the deleted store_ids so their raw-history chunks can be archived
+        # in this same transaction (chunks map to messages by store_id; a deleted
+        # message's chunks must drop from ranking).
         deleted_store_ids = [
             int(row[0])
             for row in conn.execute(
-                f"SELECT store_id FROM messages WHERE EXISTS ("
+                f"DELETE FROM messages WHERE EXISTS ("
                 f"SELECT 1 FROM {scope_table} AS scope "
-                "WHERE scope.session_id = messages.session_id)"
+                "WHERE scope.session_id = messages.session_id) RETURNING store_id"
             ).fetchall()
         ]
-        msg_cur = conn.execute(
-            f"DELETE FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        )
         archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
         if callable(archive_chunks) and deleted_store_ids:
-            archive_chunks(deleted_store_ids, connection=conn)
+            archive_chunks(deleted_store_ids, connection=conn, deleted_only=True)
         nodes_deleted = 0
         purge = getattr(engine, "_purge_embeddings_for_nodes", None)
         while True:
             deleted_ids = SummaryDAG.delete_node_batch(
                 conn,
                 (),
-                staged_scope=True,
+                staged_scope=scope_table,
             )
             if not deleted_ids:
                 break
@@ -1901,12 +1915,6 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             if callable(purge):
                 purge(deleted_ids, connection=conn)
 
-        lifecycle_scope = "temp_lcm_delete_lifecycle_scope"
-        conn.execute(
-            f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}("
-            "conversation_id TEXT PRIMARY KEY) WITHOUT ROWID"
-        )
-        conn.execute(f"DELETE FROM {lifecycle_scope}")
         conn.execute(
             f"INSERT OR IGNORE INTO {lifecycle_scope}(conversation_id) "
             f"SELECT state.conversation_id FROM {scope_table} AS scope "
@@ -1941,29 +1949,25 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
         lifecycle_deleted = 0
         while True:
             rows = conn.execute(
+                "DELETE FROM lcm_lifecycle_state WHERE conversation_id IN ("
                 f"SELECT state.conversation_id FROM lcm_lifecycle_state AS state "
                 f"JOIN {lifecycle_scope} AS scoped ON {deletable_where} "
-                "ORDER BY state.conversation_id LIMIT 256",
+                "ORDER BY state.conversation_id LIMIT 256) RETURNING conversation_id",
                 (protected, protected, protected, protected),
             ).fetchall()
             if not rows:
                 break
-            conversation_ids = [str(row[0]) for row in rows]
-            placeholders = ",".join("?" for _ in conversation_ids)
-            cur = conn.execute(
-                f"DELETE FROM lcm_lifecycle_state "
-                f"WHERE conversation_id IN ({placeholders})",
-                conversation_ids,
-            )
-            lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
+            lifecycle_deleted += len(rows)
         lifecycle_skipped = scoped_count - lifecycle_deleted
+        conn.execute(f"DROP TABLE IF EXISTS {scope_table}")
+        conn.execute(f"DROP TABLE IF EXISTS {lifecycle_scope}")
         conn.commit()
     except Exception:
         conn.rollback()
         raise
 
     return {
-        "messages_deleted": msg_cur.rowcount if msg_cur.rowcount is not None else 0,
+        "messages_deleted": len(deleted_store_ids),
         "nodes_deleted": nodes_deleted,
         "lifecycle_deleted": lifecycle_deleted,
         "lifecycle_skipped": lifecycle_skipped,
