@@ -709,6 +709,10 @@ _SESSION_END_BUSY_TIMEOUT_MS = 50
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 _TOTAL_COMPACTIONS_SCOPE = "current_conversation"
 
+# A compaction that leaves less than this share of the threshold free is followed by the next
+# one within a few calls. Same share as the refill breaker of the built-in Hermes compressor.
+_MIN_COMPACTION_ROOM_FRACTION = 0.10
+
 # Auto-focus topic derivation: infer a compact focus hint from the most recent
 # real user turns so that summarization can prioritise current user intent.
 # Mirrors Hermes upstream fix/compression-auto-focus-topic (#44687 branch).
@@ -1051,6 +1055,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         }
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
+        # Hermes reads the first flag after compress(). It reads the second, which
+        # record_completed_compaction() sets, just before update_from_response().
+        self._last_compression_made_progress = False
+        self._verify_compaction_cleared_threshold = False
+        self._last_compaction_left_room = True
         # Ingest-failure tracking. The core promise is that nothing is ever
         # lost, but a swallowed persistence error (disk full, DB locked,
         # corruption) silently breaks it: the turn continues while messages
@@ -1583,6 +1592,18 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     # -- ContextEngine required methods ------------------------------------
 
+    def record_completed_compaction(
+        self, *, used_fallback: bool = False, feasibility_skip: bool = False
+    ) -> None:
+        """Let the next response confirm a compaction that Hermes or Codex completed.
+
+        Hermes calls this after it commits a result that reported progress, and after a
+        native Codex compaction. An auxiliary thread is left out: its usage does not reach
+        the code that clears the check, so one compaction would confirm all later ones.
+        """
+        if not self._thread_context_stateless():
+            self._verify_compaction_cleared_threshold = True
+
     def update_from_response(self, usage: Dict[str, Any]) -> None:
         if self._thread_context_stateless():
             auxiliary_session_id = self._thread_context_session_id()
@@ -1642,7 +1663,15 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     if generation_matches:
                         self._auxiliary_last_prompt_tokens[auxiliary_session_id] = prompt_tokens
             return
+        # One response settles a committed compaction, also when it reports no token count.
+        self._verify_compaction_cleared_threshold = False
+        # Hermes sets -1 when it commits a compaction, so this is the first prompt after it.
+        first_prompt_after_compaction = self.last_prompt_tokens == -1
         self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        if first_prompt_after_compaction and self.last_prompt_tokens > 0:
+            self._last_compaction_left_room = self.last_prompt_tokens <= self.threshold_tokens * (
+                1 - _MIN_COMPACTION_ROOM_FRACTION
+            )
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
 

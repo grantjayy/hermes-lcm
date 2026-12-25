@@ -397,6 +397,7 @@ class CompactionMixin:
                  focus_topic: Optional[str] = None,
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
+        self._last_compression_made_progress = False
         try:
             self._compress_boundary_marker = None
             result = self._compress_impl(
@@ -406,6 +407,13 @@ class CompactionMixin:
                 force=force,
             )
             self._remember_compress_boundary(messages, result)
+            # Hermes limits the compactions of one turn. It resets that count only after a
+            # compaction that reports progress here and a provider prompt below the threshold.
+            # After a compaction that left no room, report none: the next compaction would
+            # follow within a few calls, and that limit is what ends such a loop.
+            self._last_compression_made_progress = (
+                self._last_compaction_left_room and result != messages
+            )
             return result
         except BaseException:
             self._last_compression_status = "error"

@@ -22,6 +22,13 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A long turn no longer stops compacting after `compression.max_attempts`
+  compactions. Hermes resets that count after a compaction that worked, but LCM
+  never reported one, so every compaction of the turn counted. The context then
+  grew until the provider refused the request. LCM now reports the result. When the
+  first prompt after a compaction leaves less than 10% of the threshold free, the
+  next compaction still counts, so compactions that barely help stay limited.
+  Subagents keep the old count. Based on an upstream pull request by Elevatormusic.
 - Binding a session no longer scans the whole message store. Once the lifecycle
   table passed `empty_lifecycle_gc_threshold` rows, every bind read every entry of
   a message index while it held the write lock. On a large database this blocked
