@@ -28,6 +28,9 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   later write failed at once, also when no other writer was active, and each
   failed compaction ended its turn. The message store and the summary DAG now
   roll back a failed write.
+- `/lcm doctor clean apply` no longer deletes summaries of a session from an
+  earlier cleanup when a save fails while it runs. The rollback of that save
+  brought back the earlier list of sessions.
 - Startup no longer mistakes a message that another process saves at that moment
   for a damaged search index. LCM counted the messages and the indexed documents
   in two statements, so a row committed in between made the counts differ. It

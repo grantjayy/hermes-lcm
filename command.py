@@ -1957,6 +1957,11 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             )
             lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
         lifecycle_skipped = scoped_count - lifecycle_deleted
+        # These lists stay on the shared connection. If a sibling save fails
+        # during a later cleanup, its rollback restores the last committed list,
+        # and cleanup would go on to delete the sessions in it. Commit them empty.
+        conn.execute(f"DELETE FROM {scope_table}")
+        conn.execute(f"DELETE FROM {lifecycle_scope}")
         conn.commit()
     except Exception:
         conn.rollback()

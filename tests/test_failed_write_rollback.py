@@ -13,7 +13,10 @@ import sqlite3
 
 import pytest
 
+from hermes_lcm.command import handle_lcm_command
+from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.store import MessageStore
 
 
@@ -121,3 +124,40 @@ def test_write_leaves_a_maintenance_transaction_to_its_owner(lcm, write):
     assert store.connection.execute("SELECT COUNT(*) FROM messages").fetchone() == (0,)
     store.connection.rollback()
     assert store.get(1)["content"] == "old"
+
+
+def test_rollback_during_cleanup_does_not_delete_the_previous_cleanup_list(tmp_path, monkeypatch):
+    config = LCMConfig(
+        database_path=str(tmp_path / "lcm.db"),
+        ignore_session_patterns=["cron*"],
+        doctor_clean_apply_enabled=True,
+    )
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+    store = engine._store
+
+    def seed(session_id):
+        message_id = store.append(session_id, {"role": "user", "content": "stored"})
+        engine._dag.add_node(
+            SummaryNode(session_id=session_id, summary="kept", source_ids=[message_id])
+        )
+
+    def failing_batch(*_args, **_kwargs):
+        with pytest.raises(sqlite3.IntegrityError):
+            store._append_protected_batch("live", [{"role": None, "content": "bad"}])
+
+    try:
+        engine._session_id = "live"
+        seed("cron-old")
+        assert "status: ok" in handle_lcm_command("doctor clean apply", engine)
+        # The cleaned session is active again, so cleanup must not touch it.
+        engine._session_id = "cron-old"
+        seed("cron-old")
+        seed("cron-new")
+        monkeypatch.setattr(engine, "_archive_chunks_for_messages", failing_batch)
+
+        handle_lcm_command("doctor clean apply", engine)
+
+        assert len(store.get_range("cron-old")) == 1
+        assert len(engine._dag.get_session_nodes("cron-old")) == 1
+    finally:
+        engine.shutdown()
