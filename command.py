@@ -1900,7 +1900,7 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
         ]
         archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
         if callable(archive_chunks) and deleted_store_ids:
-            archive_chunks(deleted_store_ids, connection=conn)
+            archive_chunks(deleted_store_ids, connection=conn, deleted_only=True)
         nodes_deleted = 0
         purge = getattr(engine, "_purge_embeddings_for_nodes", None)
         while True:

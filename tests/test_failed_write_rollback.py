@@ -15,11 +15,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm.command import _delete_clean_candidates_atomically
+from hermes_lcm.command import _delete_clean_candidates_atomically, _ensure_inflight_table
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.store import MessageStore
+from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 
 
 def _node(summary="summary"):
@@ -165,28 +166,53 @@ class _RollbackBefore:
 @pytest.mark.parametrize("switch_session", [False, True], ids=["rollback", "rollback and /new"])
 def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path, switch_session):
     engine = LCMEngine(
-        config=LCMConfig(database_path=str(tmp_path / "lcm.db")),
+        config=LCMConfig(database_path=str(tmp_path / "lcm.db"), embeddings_enabled=True),
         hermes_home=str(tmp_path / "home"),
     )
     store = engine._store
     conn = store.connection
     other = sqlite3.connect(tmp_path / "lcm.db", isolation_level=None)
+    vectors = VectorStore(tmp_path / "lcm.db")
+    vectors.register_profile("m", "ollama", 3)
+    summary_identity = vectors.capture_identity("m")
+    vectors.register_profile("m", "ollama", 3, task="chunk")
+    chunk_identity = EmbeddingIdentity.canonical("ollama", "m", "", 3, "float32", "little", "chunk")
+    _ensure_inflight_table(vectors.connection)
 
     def rows(session_id):
+        node = "summary_nodes JOIN {} ON embedded_id = CAST(node_id AS TEXT)"
         return [
             conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (session_id,)).fetchone()[0]
             for table, column in (
                 ("messages", "session_id"),
+                ("messages JOIN lcm_chunk_meta USING (store_id)", "archived = 0 AND messages.session_id"),
                 ("summary_nodes", "session_id"),
+                (node.format("lcm_embedding_vectors"), "summary_nodes.session_id"),
+                (node.format("lcm_embedding_meta"), "summary_nodes.session_id"),
+                (node.format("lcm_embedding_backfill_inflight"), "summary_nodes.session_id"),
                 ("lcm_lifecycle_state", "current_session_id"),
             )
         ]
 
     def clean(active, junk, points=()):
         for session_id in (active, junk):
-            store.append(session_id, {"role": "user", "content": "stored"})
-            engine._dag.add_node(SummaryNode(session_id=session_id, summary="s", source_ids=[1]))
+            message_id = store.append(session_id, {"role": "user", "content": "stored"})
+            node_id = engine._dag.add_node(
+                SummaryNode(session_id=session_id, summary="s", source_ids=[message_id])
+            )
             engine._lifecycle.bind_session(session_id)
+            vectors.record_embedding(
+                node_id, "summary", "m", [1.0, 0.0, 0.0], identity=summary_identity
+            )
+            vectors.record_chunk_embedding(
+                f"{message_id}:0", "m", [1.0, 0.0, 0.0], store_id=message_id, chunk_index=0,
+                char_start=0, char_end=6, token_estimate=1, identity=chunk_identity,
+            )
+            other.execute(
+                "INSERT INTO lcm_embedding_backfill_inflight(embedded_id, identity_hash, state) "
+                "VALUES (?, 'identity', 'uncertain')",
+                (str(node_id),),
+            )
         expected = {active: rows(active)}
 
         def move_junk_to_a_new_session():
@@ -203,7 +229,12 @@ def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path, switch_session):
             expected["fresh"] = rows("fresh")
 
         shared = _RollbackBefore(conn, points, move_junk_to_a_new_session)
-        cleanup = SimpleNamespace(_store=SimpleNamespace(connection=shared), _session_id=active)
+        cleanup = SimpleNamespace(
+            _store=SimpleNamespace(connection=shared),
+            _session_id=active,
+            _archive_chunks_for_messages=engine._archive_chunks_for_messages,
+            _purge_embeddings_for_nodes=engine._purge_embeddings_for_nodes,
+        )
         try:
             _delete_clean_candidates_atomically(cleanup, {junk})
         except sqlite3.OperationalError as exc:
@@ -214,7 +245,8 @@ def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path, switch_session):
     try:
         # Each run cleans the session that is active in the next one.
         statements = clean("a", "b")
-        assert rows("b") == [0, 0, 0]
+        assert min(rows("a")) == 1 and max(rows("b")) == 0
+        assert conn.execute("SELECT COUNT(*) FROM lcm_embedding_vectors").fetchone() == (1,)
         points = range(statements)
         cases = [(p,) for p in points] + list(itertools.combinations(points, 2))
         for number, case in enumerate(cases):
@@ -226,5 +258,6 @@ def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path, switch_session):
             clean(junk, active, case)
             other.execute("DELETE FROM lcm_lifecycle_state")
     finally:
+        vectors.close()
         other.close()
         engine.shutdown()

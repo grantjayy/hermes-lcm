@@ -4435,6 +4435,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         store_ids: "list[int]",
         *,
         connection: "sqlite3.Connection | None" = None,
+        deleted_only: bool = False,
     ) -> None:
         """Soft-archive raw-history chunks for purged/GC'd messages (best effort).
 
@@ -4454,7 +4455,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if connection is not None:
                 for offset in range(0, len(store_ids), 256):
                     VectorStore.archive_chunks_for_messages_on_connection(
-                        connection, store_ids[offset:offset + 256]
+                        connection,
+                        store_ids[offset:offset + 256],
+                        deleted_only=deleted_only,
                     )
                 return
             store = VectorStore(self._store.db_path, config=self._config)
