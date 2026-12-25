@@ -1864,10 +1864,24 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             "lifecycle_skipped": 0,
         }
 
+    scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
+    lifecycle_scope = "temp_lcm_delete_lifecycle_scope"
     try:
+        # The session lists stay on the shared connection. If a sibling save
+        # fails while this cleanup runs, its rollback restores the last committed
+        # lists, and cleanup would delete the sessions of an earlier run. Commit
+        # them empty first, because an earlier run can also have failed.
+        conn.execute("BEGIN IMMEDIATE")
+        SummaryDAG.stage_delete_session_scope(conn, ())
+        conn.execute(
+            f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}("
+            "conversation_id TEXT PRIMARY KEY) WITHOUT ROWID"
+        )
+        conn.execute(f"DELETE FROM {lifecycle_scope}")
+        conn.commit()
+
         conn.execute("BEGIN IMMEDIATE")
         SummaryDAG.stage_delete_session_scope(conn, session_ids)
-        scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
         # Capture the store_ids about to be deleted so their raw-history chunks
         # can be archived in this same transaction (chunks map to messages by
         # store_id; a deleted message's chunks must drop from ranking).
@@ -1901,12 +1915,6 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             if callable(purge):
                 purge(deleted_ids, connection=conn)
 
-        lifecycle_scope = "temp_lcm_delete_lifecycle_scope"
-        conn.execute(
-            f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}("
-            "conversation_id TEXT PRIMARY KEY) WITHOUT ROWID"
-        )
-        conn.execute(f"DELETE FROM {lifecycle_scope}")
         conn.execute(
             f"INSERT OR IGNORE INTO {lifecycle_scope}(conversation_id) "
             f"SELECT state.conversation_id FROM {scope_table} AS scope "
@@ -1957,11 +1965,6 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             )
             lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
         lifecycle_skipped = scoped_count - lifecycle_deleted
-        # These lists stay on the shared connection. If a sibling save fails
-        # during a later cleanup, its rollback restores the last committed list,
-        # and cleanup would go on to delete the sessions in it. Commit them empty.
-        conn.execute(f"DELETE FROM {scope_table}")
-        conn.execute(f"DELETE FROM {lifecycle_scope}")
         conn.commit()
     except Exception:
         conn.rollback()

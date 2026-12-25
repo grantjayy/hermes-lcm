@@ -126,7 +126,10 @@ def test_write_leaves_a_maintenance_transaction_to_its_owner(lcm, write):
     assert store.get(1)["content"] == "old"
 
 
-def test_rollback_during_cleanup_does_not_delete_the_previous_cleanup_list(tmp_path, monkeypatch):
+@pytest.mark.parametrize("first_cleanup", ["succeeds", "fails after its list was committed"])
+def test_rollback_during_cleanup_does_not_delete_the_previous_cleanup_list(
+    tmp_path, monkeypatch, first_cleanup
+):
     config = LCMConfig(
         database_path=str(tmp_path / "lcm.db"),
         ignore_session_patterns=["cron*"],
@@ -148,16 +151,22 @@ def test_rollback_during_cleanup_does_not_delete_the_previous_cleanup_list(tmp_p
     try:
         engine._session_id = "live"
         seed("cron-old")
-        assert "status: ok" in handle_lcm_command("doctor clean apply", engine)
+        if first_cleanup == "succeeds":
+            assert "status: ok" in handle_lcm_command("doctor clean apply", engine)
+        else:
+            SummaryDAG.stage_delete_session_scope(store.connection, ["cron-old"])
+            store.connection.commit()
         # The cleaned session is active again, so cleanup must not touch it.
         engine._session_id = "cron-old"
         seed("cron-old")
         seed("cron-new")
+        messages = len(store.get_range("cron-old"))
+        summaries = len(engine._dag.get_session_nodes("cron-old"))
         monkeypatch.setattr(engine, "_archive_chunks_for_messages", failing_batch)
 
         handle_lcm_command("doctor clean apply", engine)
 
-        assert len(store.get_range("cron-old")) == 1
-        assert len(engine._dag.get_session_nodes("cron-old")) == 1
+        assert len(store.get_range("cron-old")) == messages
+        assert len(engine._dag.get_session_nodes("cron-old")) == summaries
     finally:
         engine.shutdown()
