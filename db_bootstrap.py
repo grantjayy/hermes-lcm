@@ -2425,18 +2425,20 @@ def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalConten
         if spec.indexed_column not in column_names:
             return True
 
-        content_count = conn.execute(
-            f"SELECT COUNT(*) FROM {quote_sql_identifier(spec.content_table)}"
-        ).fetchone()[0]
         # For an external-content FTS5 table, ``COUNT(*) FROM <fts>`` reads
         # through to the content table (so it can never reveal a lagging index)
         # and is O(index size). The ``<fts>_docsize`` shadow table holds the
         # true indexed-document count and is a cheap ordinary-table count. Its
         # existence is already guaranteed by the shadow-table check above.
+        #
+        # Both counts must come from one statement, so that they share one read
+        # snapshot. With two statements, a row that another process commits in
+        # between looks like a lagging index.
         docsize_table = f"{spec.table_name}_docsize"
-        fts_count = conn.execute(
-            f"SELECT COUNT(*) FROM {quote_sql_identifier(docsize_table)}"
-        ).fetchone()[0]
+        content_count, fts_count = conn.execute(
+            f"SELECT (SELECT COUNT(*) FROM {quote_sql_identifier(spec.content_table)}), "
+            f"(SELECT COUNT(*) FROM {quote_sql_identifier(docsize_table)})"
+        ).fetchone()
         if int(content_count or 0) != int(fts_count or 0):
             return True
     except sqlite3.DatabaseError as exc:
@@ -3050,9 +3052,10 @@ def repair_external_content_fts(
             # Explicit repair (and synchronous startup when background scans are
             # disabled) must revalidate same-row-count token drift while owning
             # the write boundary. A repaired winner is accepted without a second
-            # destructive rebuild.
+            # destructive rebuild. Startup keeps its throttle here: the deep check
+            # blocks every other writer for as long as it takes to read the index.
             owner_rebuild_needed = _fts_needs_rebuild(
-                conn, spec, now=now, throttle=False
+                conn, spec, now=now, throttle=throttle
             )
         if owner_rebuild_needed:
             db_path = conn.execute("PRAGMA database_list").fetchone()
