@@ -318,21 +318,18 @@ class SummaryDAG:
             where += " AND n.depth < ?"
             args.append(int(min_depth))
             order = "n.session_id, n.depth, n.node_id"
+        # Select and delete in one statement. Between two statements a sibling
+        # rollback can release the write lock, and a node can then move to
+        # another session before it is deleted by its id.
         rows = conn.execute(
+            f"DELETE FROM summary_nodes WHERE node_id IN ("
             f"SELECT n.node_id FROM summary_nodes AS n "
             f"JOIN {scope_table} AS scope "
             f"ON scope.session_id = n.session_id WHERE {where} "
-            f"ORDER BY {order} LIMIT ?",
+            f"ORDER BY {order} LIMIT ?) RETURNING node_id",
             (*args, limit),
         ).fetchall()
-        node_ids = [int(row[0]) for row in rows]
-        if node_ids:
-            id_placeholders = ",".join("?" for _ in node_ids)
-            conn.execute(
-                f"DELETE FROM summary_nodes WHERE node_id IN ({id_placeholders})",
-                node_ids,
-            )
-        return node_ids
+        return sorted(int(row[0]) for row in rows)
 
     def _delete_nodes_batched(
         self,

@@ -129,16 +129,21 @@ def test_write_leaves_a_maintenance_transaction_to_its_owner(lcm, write):
 
 
 class _RollbackBefore:
-    """The shared connection, with a sibling rollback before chosen statements."""
+    """The shared connection, with a sibling rollback before chosen statements.
 
-    def __init__(self, conn, points):
+    A rollback releases the write lock, so ``after`` can write from elsewhere.
+    """
+
+    def __init__(self, conn, points, after):
         self._conn = conn
         self._points = points
+        self._after = after
         self.statements = 0
 
     def _interrupt(self):
         if self.statements in self._points:
             self._conn.rollback()
+            self._after()
         self.statements += 1
 
     def execute(self, *args):
@@ -157,37 +162,59 @@ class _RollbackBefore:
         self._conn.rollback()
 
 
-def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path):
+@pytest.mark.parametrize("switch_session", [False, True], ids=["rollback", "rollback and /new"])
+def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path, switch_session):
     engine = LCMEngine(
         config=LCMConfig(database_path=str(tmp_path / "lcm.db")),
         hermes_home=str(tmp_path / "home"),
     )
     store = engine._store
     conn = store.connection
+    other = sqlite3.connect(tmp_path / "lcm.db", isolation_level=None)
 
-    def count(table, session_id):
-        return conn.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (session_id,)
-        ).fetchone()[0]
+    def rows(session_id):
+        return [
+            conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (session_id,)).fetchone()[0]
+            for table, column in (
+                ("messages", "session_id"),
+                ("summary_nodes", "session_id"),
+                ("lcm_lifecycle_state", "current_session_id"),
+            )
+        ]
 
     def clean(active, junk, points=()):
         for session_id in (active, junk):
             store.append(session_id, {"role": "user", "content": "stored"})
             engine._dag.add_node(SummaryNode(session_id=session_id, summary="s", source_ids=[1]))
-        shared = _RollbackBefore(conn, points)
+            engine._lifecycle.bind_session(session_id)
+        expected = {active: rows(active)}
+
+        def move_junk_to_a_new_session():
+            # What /new does: the rows stay, but another session owns them now.
+            if not switch_session or "fresh" in expected:
+                return
+            other.execute("UPDATE messages SET session_id = 'fresh' WHERE session_id = ?", (junk,))
+            other.execute("UPDATE summary_nodes SET session_id = 'fresh' WHERE session_id = ?", (junk,))
+            other.execute(
+                "UPDATE lcm_lifecycle_state SET current_session_id = 'fresh' "
+                "WHERE current_session_id = ?",
+                (junk,),
+            )
+            expected["fresh"] = rows("fresh")
+
+        shared = _RollbackBefore(conn, points, move_junk_to_a_new_session)
         cleanup = SimpleNamespace(_store=SimpleNamespace(connection=shared), _session_id=active)
-        before = count("messages", active), count("summary_nodes", active)
         try:
             _delete_clean_candidates_atomically(cleanup, {junk})
         except sqlite3.OperationalError as exc:
             assert "no such table" in str(exc)
-        assert (count("messages", active), count("summary_nodes", active)) == before, points
+        assert {session_id: rows(session_id) for session_id in expected} == expected, points
         return shared.statements
 
     try:
         # Each run cleans the session that is active in the next one.
         statements = clean("a", "b")
-        assert count("messages", "b") == count("summary_nodes", "b") == 0
+        assert rows("b") == [0, 0, 0]
         points = range(statements)
         cases = [(p,) for p in points] + list(itertools.combinations(points, 2))
         for number, case in enumerate(cases):
@@ -197,5 +224,7 @@ def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path):
             SummaryDAG.stage_delete_session_scope(conn, [junk])
             conn.commit()
             clean(junk, active, case)
+            other.execute("DELETE FROM lcm_lifecycle_state")
     finally:
+        other.close()
         engine.shutdown()
