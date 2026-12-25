@@ -20773,6 +20773,45 @@ class TestSessionRollover:
         finally:
             engine.shutdown()
 
+    def test_bind_lifecycle_gc_leaves_rows_for_a_later_bind_when_a_writer_is_active(self, tmp_path):
+        db_path = tmp_path / "lcm_gc_busy.db"
+        engine = LCMEngine(config=LCMConfig(
+            database_path=str(db_path),
+            empty_lifecycle_gc_enabled=True,
+            empty_lifecycle_gc_threshold=1,
+        ))
+        writer = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            for i in range(3):
+                engine._lifecycle.bind_session(f"orphan-{i}")
+            stale_ts = time.time() - (25 * 3600)
+            conn = engine._lifecycle._conn
+            conn.execute(
+                "UPDATE lcm_lifecycle_state SET current_bound_at = ?, updated_at = ?",
+                (stale_ts, stale_ts),
+            )
+
+            def another_writer_wins(statement: str) -> None:
+                if statement == "BEGIN IMMEDIATE":
+                    conn.set_trace_callback(None)
+                    writer.execute("BEGIN IMMEDIATE")
+
+            conn.set_trace_callback(another_writer_wins)
+            started = time.monotonic()
+            engine.on_session_start("live-session", platform="cli", context_length=200000)
+            # The shared busy timeout is 30 seconds.
+            assert time.monotonic() - started < 10
+            assert writer.in_transaction
+            assert engine._lifecycle.row_count() == 4
+
+            writer.rollback()
+            engine.on_session_start("live-session", platform="cli", context_length=200000)
+            assert engine._lifecycle.row_count() == 1
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        finally:
+            writer.close()
+            engine.shutdown()
+
     def test_bind_lifecycle_gc_preserves_recent_empty_active_session_from_other_engine(self, tmp_path):
         config = LCMConfig(
             database_path=str(tmp_path / "lcm_gc_active_empty.db"),
