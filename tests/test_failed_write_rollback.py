@@ -9,11 +9,13 @@ later write fails at once with SQLITE_BUSY_SNAPSHOT.
 write may only roll back a transaction that it opened.
 """
 
+import itertools
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm.command import handle_lcm_command
+from hermes_lcm.command import _delete_clean_candidates_atomically
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -126,47 +128,74 @@ def test_write_leaves_a_maintenance_transaction_to_its_owner(lcm, write):
     assert store.get(1)["content"] == "old"
 
 
-@pytest.mark.parametrize("first_cleanup", ["succeeds", "fails after its list was committed"])
-def test_rollback_during_cleanup_does_not_delete_the_previous_cleanup_list(
-    tmp_path, monkeypatch, first_cleanup
-):
-    config = LCMConfig(
-        database_path=str(tmp_path / "lcm.db"),
-        ignore_session_patterns=["cron*"],
-        doctor_clean_apply_enabled=True,
+class _RollbackBefore:
+    """The shared connection, with a sibling rollback before chosen statements."""
+
+    def __init__(self, conn, points):
+        self._conn = conn
+        self._points = points
+        self.statements = 0
+
+    def _interrupt(self):
+        if self.statements in self._points:
+            self._conn.rollback()
+        self.statements += 1
+
+    def execute(self, *args):
+        self._interrupt()
+        return self._conn.execute(*args)
+
+    def executemany(self, *args):
+        self._interrupt()
+        return self._conn.executemany(*args)
+
+    def commit(self):
+        self._interrupt()
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+
+def test_sibling_rollbacks_never_widen_a_cleanup(tmp_path):
+    engine = LCMEngine(
+        config=LCMConfig(database_path=str(tmp_path / "lcm.db")),
+        hermes_home=str(tmp_path / "home"),
     )
-    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
     store = engine._store
+    conn = store.connection
 
-    def seed(session_id):
-        message_id = store.append(session_id, {"role": "user", "content": "stored"})
-        engine._dag.add_node(
-            SummaryNode(session_id=session_id, summary="kept", source_ids=[message_id])
-        )
+    def count(table, session_id):
+        return conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
 
-    def failing_batch(*_args, **_kwargs):
-        with pytest.raises(sqlite3.IntegrityError):
-            store._append_protected_batch("live", [{"role": None, "content": "bad"}])
+    def clean(active, junk, points=()):
+        for session_id in (active, junk):
+            store.append(session_id, {"role": "user", "content": "stored"})
+            engine._dag.add_node(SummaryNode(session_id=session_id, summary="s", source_ids=[1]))
+        shared = _RollbackBefore(conn, points)
+        cleanup = SimpleNamespace(_store=SimpleNamespace(connection=shared), _session_id=active)
+        before = count("messages", active), count("summary_nodes", active)
+        try:
+            _delete_clean_candidates_atomically(cleanup, {junk})
+        except sqlite3.OperationalError as exc:
+            assert "no such table" in str(exc)
+        assert (count("messages", active), count("summary_nodes", active)) == before, points
+        return shared.statements
 
     try:
-        engine._session_id = "live"
-        seed("cron-old")
-        if first_cleanup == "succeeds":
-            assert "status: ok" in handle_lcm_command("doctor clean apply", engine)
-        else:
-            SummaryDAG.stage_delete_session_scope(store.connection, ["cron-old"])
-            store.connection.commit()
-        # The cleaned session is active again, so cleanup must not touch it.
-        engine._session_id = "cron-old"
-        seed("cron-old")
-        seed("cron-new")
-        messages = len(store.get_range("cron-old"))
-        summaries = len(engine._dag.get_session_nodes("cron-old"))
-        monkeypatch.setattr(engine, "_archive_chunks_for_messages", failing_batch)
-
-        handle_lcm_command("doctor clean apply", engine)
-
-        assert len(store.get_range("cron-old")) == messages
-        assert len(engine._dag.get_session_nodes("cron-old")) == summaries
+        # Each run cleans the session that is active in the next one.
+        statements = clean("a", "b")
+        assert count("messages", "b") == count("summary_nodes", "b") == 0
+        points = range(statements)
+        cases = [(p,) for p in points] + list(itertools.combinations(points, 2))
+        for number, case in enumerate(cases):
+            active, junk = ("b", "a") if number % 2 == 0 else ("a", "b")
+            clean(active, junk)
+            # An earlier cleanup that failed can leave its list committed.
+            SummaryDAG.stage_delete_session_scope(conn, [junk])
+            conn.commit()
+            clean(junk, active, case)
     finally:
         engine.shutdown()

@@ -274,17 +274,19 @@ class SummaryDAG:
     def stage_delete_session_scope(
         conn: sqlite3.Connection,
         session_ids: Sequence[str],
+        *,
+        table: str = _DELETE_SESSION_SCOPE_TABLE,
     ) -> int:
         """Stage an arbitrarily large caller-owned session scope in TEMP SQL."""
         normalized = tuple(sorted({str(value) for value in session_ids if value}))
         conn.execute(
-            f"CREATE TEMP TABLE IF NOT EXISTS {_DELETE_SESSION_SCOPE_TABLE}("
+            f"CREATE TEMP TABLE IF NOT EXISTS {table}("
             "session_id TEXT PRIMARY KEY) WITHOUT ROWID"
         )
-        conn.execute(f"DELETE FROM {_DELETE_SESSION_SCOPE_TABLE}")
+        conn.execute(f"DELETE FROM {table}")
         for offset in range(0, len(normalized), _DELETE_SESSION_SCOPE_INSERT_CHUNK):
             conn.executemany(
-                f"INSERT INTO {_DELETE_SESSION_SCOPE_TABLE}(session_id) VALUES(?)",
+                f"INSERT INTO {table}(session_id) VALUES(?)",
                 ((value,) for value in normalized[offset:offset + _DELETE_SESSION_SCOPE_INSERT_CHUNK]),
             )
         return len(normalized)
@@ -296,17 +298,19 @@ class SummaryDAG:
         *,
         min_depth: int | None = None,
         batch_size: int = 256,
-        staged_scope: bool = False,
+        staged_scope: str | None = None,
     ) -> list[int]:
         """Delete and return one deterministic, SQL-bounded node-id batch.
 
         The caller owns transaction boundaries. Temporal invalidation remains
         trigger-owned; the returned exact ids are for external consumers such
         as the embedding purge and are never pre-enumerated corpus-wide.
+        ``staged_scope`` names a scope table that the caller already staged.
         """
         limit = max(1, min(256, int(batch_size)))
-        if not staged_scope and not SummaryDAG.stage_delete_session_scope(conn, session_ids):
+        if staged_scope is None and not SummaryDAG.stage_delete_session_scope(conn, session_ids):
             return []
+        scope_table = staged_scope or _DELETE_SESSION_SCOPE_TABLE
         where = "1 = 1"
         args: list[object] = []
         order = "n.session_id, n.node_id"
@@ -316,7 +320,7 @@ class SummaryDAG:
             order = "n.session_id, n.depth, n.node_id"
         rows = conn.execute(
             f"SELECT n.node_id FROM summary_nodes AS n "
-            f"JOIN {_DELETE_SESSION_SCOPE_TABLE} AS scope "
+            f"JOIN {scope_table} AS scope "
             f"ON scope.session_id = n.session_id WHERE {where} "
             f"ORDER BY {order} LIMIT ?",
             (*args, limit),
