@@ -23,6 +23,7 @@ import hashlib
 import json
 
 from .dag import SummaryNode
+from .escalation import _L3_TRUNCATION_MARKER
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
@@ -392,6 +393,85 @@ class CompactionMixin:
             used += msg_tokens
         return selected
 
+    def _match_published_leaves(
+        self,
+        candidate_raw: List[Dict[str, Any]],
+    ) -> tuple[int, List[SummaryNode]]:
+        """Find the leaves that already hold a summary of the leading messages.
+
+        Hermes can compact a chat in the background while a turn runs. The turn then
+        still holds the raw messages, but their leaves are published, and assembly
+        shows every published leaf. Another summary of them would be a second copy.
+
+        Returns how many leading messages the leaves cover, and the leaves.
+        """
+        leaves_by_tokens: Dict[int, List[SummaryNode]] = {}
+        for node in self._dag.get_session_nodes(self._session_id, depth=0, limit=100_000):
+            # A level 3 leaf is a raw cut. A real summary of its messages is worth a call.
+            if (
+                node.source_type == "messages"
+                and node.source_ids
+                and _L3_TRUNCATION_MARKER not in node.summary
+            ):
+                leaves_by_tokens.setdefault(node.source_token_count, []).append(node)
+
+        covered = 0
+        reused: List[SummaryNode] = []
+        while leaves_by_tokens:
+            best_end = 0
+            best_leaf: Optional[SummaryNode] = None
+            tokens = 0
+            for end in range(covered + 1, len(candidate_raw) + 1):
+                tokens += count_message_tokens(candidate_raw[end - 1])
+                # Without its call, replay would drop a tool result that follows.
+                if end < len(candidate_raw) and candidate_raw[end].get("role") == "tool":
+                    continue
+                for leaf in leaves_by_tokens.get(tokens, []):
+                    if self._leaf_summarized_messages(leaf, candidate_raw[covered:end]):
+                        best_end, best_leaf = end, leaf
+                        break
+            if best_leaf is None:
+                break
+            covered = best_end
+            reused.append(best_leaf)
+        return covered, reused
+
+    def _leaf_summarized_messages(
+        self,
+        leaf: SummaryNode,
+        messages: List[Dict[str, Any]],
+    ) -> bool:
+        """Return whether these messages, whose token count matches, are the leaf's source.
+
+        ``source_ids`` can lack messages that went into the summary, because not every
+        message maps to a stored row. ``source_token_count`` counts all of them, so an
+        equal count proves that no message here is one the summary never saw.
+
+        A mapped message matches by its row id, so a new message with old text never
+        matches. A message that was compacted before this engine bound to the session has
+        no mapped row, and matches by its replay identity.
+        """
+        store_ids = self._current_compress_store_ids_by_message_id
+        rows: Optional[Dict[int, Dict[str, Any]]] = None
+        matched = 0
+        for msg in messages:
+            store_id = leaf.source_ids[matched] if matched < len(leaf.source_ids) else None
+            mapped_id = store_ids.get(id(msg))
+            if mapped_id is not None:
+                if mapped_id != store_id:
+                    return False
+                matched += 1
+                continue
+            if rows is None:
+                rows = self._store.get_batch(leaf.source_ids)
+            row = rows.get(store_id)
+            if row is not None and (
+                self._message_replay_identity(msg)
+                == self._message_replay_identity(row, stored_row=True)
+            ):
+                matched += 1
+        return matched == len(leaf.source_ids)
+
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
@@ -551,6 +631,7 @@ class CompactionMixin:
         leaf_compacted_this_turn = False
         dropped_replayed_scaffold_messages = False
         leaf_passes = 0
+        reused_existing_leaves = False
         estimated_active_tokens = (
             observed_prompt_tokens
             if observed_prompt_tokens is not None and observed_prompt_tokens > 0
@@ -754,8 +835,55 @@ class CompactionMixin:
                     sweep_stop_reason = "raw_prefix_drained"
                 break
 
+            # An explicit focus asks for a summary that no existing leaf can be.
+            if not explicit_focus_topic:
+                covered_len, reused_leaves = self._match_published_leaves(candidate_raw)
+                if reused_leaves:
+                    covered_messages = candidate_raw[:covered_len]
+                    remaining_start = leading_anchor_count + covered_len
+                    working_messages = (
+                        working_messages[:leading_anchor_count] + working_messages[remaining_start:]
+                    )
+                    pressure_messages = (
+                        pressure_messages[:leading_anchor_count] + pressure_messages[remaining_start:]
+                    )
+                    self._last_compacted_store_id = max(
+                        self._last_compacted_store_id,
+                        *(leaf.source_ids[-1] for leaf in reused_leaves),
+                    )
+                    self._persist_frontier_marker()
+                    estimated_active_tokens = max(
+                        0,
+                        estimated_active_tokens
+                        - count_messages_tokens(covered_messages)
+                        + sum(leaf.token_count for leaf in reused_leaves),
+                    )
+                    leaf_compacted_this_turn = True
+                    reused_existing_leaves = True
+                    logger.info(
+                        "LCM compaction reused %d existing leaf summar%s for %d messages: session=%s nodes=%s",
+                        len(reused_leaves),
+                        "y" if len(reused_leaves) == 1 else "ies",
+                        covered_len,
+                        self._session_id,
+                        [leaf.node_id for leaf in reused_leaves],
+                    )
+                    continue
+
             pressure_candidate_raw = pressure_messages[leading_anchor_count:fresh_tail_start]
             raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
+            # The existing summaries made room. A sweep goes on only for a full leaf.
+            if (
+                reused_existing_leaves
+                and leaf_passes == 0
+                and estimated_active_tokens < self.threshold_tokens
+                and (
+                    not threshold_full_sweep_active
+                    or raw_tokens_outside_tail < self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
+                )
+            ):
+                sweep_stop_reason = "existing_summaries_reused"
+                break
             if threshold_full_sweep_active:
                 to_compact = self._select_oldest_leaf_chunk(candidate_raw, sweep_chunk_tokens)
             elif self._config.dynamic_leaf_chunk_enabled:

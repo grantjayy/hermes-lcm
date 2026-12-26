@@ -588,6 +588,13 @@ What the main knobs do:
   After the first leaf pass, if a summary fails, it stops and keeps the
   remaining history as is. `lcm.threshold_full_sweep_enabled: true` in a
   profile's `config.yaml` turns it on for that profile. The environment variable wins.
+- A compaction first reuses the leaf summaries that another compaction of the same
+  session already published for its oldest messages, and logs
+  `LCM compaction reused`. It writes new summaries only for the rest. If the
+  reused leaves bring the prompt below the threshold, it stops there; a full sweep
+  goes on when the rest still fills a leaf chunk. A leaf is reused only if its
+  messages and its source token count match. An explicit focus topic and a leaf
+  that is a raw cut (level 3) always lead to a new summary.
 - `LCM_EXPANSION_CONTEXT_TOKENS` controls how much recovered material
   `lcm_expand_query` may feed to the auxiliary model. It does not change what
   LCM stores.
