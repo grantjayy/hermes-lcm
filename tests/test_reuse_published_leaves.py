@@ -3,6 +3,8 @@
 Hermes compacts a nearly full chat in the background while the turn runs. The turn
 keeps its own raw history, goes over the threshold and compacts too.
 """
+import copy
+
 import pytest
 
 import hermes_lcm.engine as engine_module
@@ -11,6 +13,8 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.escalation import _L3_TRUNCATION_MARKER
 from hermes_lcm.tokens import count_messages_tokens
+
+from tests.test_reingest_duplication import _fixture
 
 SESSION = "held-turn"
 
@@ -51,9 +55,9 @@ def summaries(monkeypatch):
 def new_engine(tmp_path):
     engines = []
 
-    def build(*, sweep=True, threshold=1500, leaf_chunk_tokens=400):
+    def build(*, sweep=True, threshold=1500, leaf_chunk_tokens=400, fresh_tail_count=4):
         engine = LCMEngine(config=LCMConfig(
-            fresh_tail_count=4,
+            fresh_tail_count=fresh_tail_count,
             leaf_chunk_tokens=leaf_chunk_tokens,
             threshold_full_sweep_enabled=sweep,
             database_path=str(tmp_path / "lcm.db"),
@@ -157,52 +161,77 @@ def test_new_message_with_the_text_of_a_covered_message_is_kept(new_engine, summ
     assert set(repeated) <= set(all_ids)
 
 
-def publish_leaf(engine, sources, messages):
-    engine._dag.add_node(SummaryNode(
-        session_id=SESSION, depth=0, summary="existing summary", token_count=2,
-        source_token_count=count_messages_tokens(messages), source_ids=sources,
-        source_type="messages", created_at=1.0))
+@pytest.mark.parametrize("bound_after_commit", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_leaf_with_unlisted_messages_is_reused_only_for_the_same_text(
+    new_engine, summaries, bound_after_commit, changed,
+):
+    """The stored order differs from the replay, so leaves lack some of their messages."""
+    data = _fixture()
+    held = data["replay"]
+    new_engine().ingest(data["stored"])
+
+    def bind():
+        return new_engine(threshold=125, leaf_chunk_tokens=60, fresh_tail_count=2)
+
+    running = None if bound_after_commit else bind()
+    if running is not None:
+        running.ingest(copy.deepcopy(held))
+    seen_by_background = copy.deepcopy(held)
+    if changed:
+        assert "false" in seen_by_background[8]["content"]
+        seen_by_background[8]["content"] = seen_by_background[8]["content"].replace("false", "true ")
+        assert count_messages_tokens(seen_by_background) == count_messages_tokens(held)
+    background = bind()
+    compress(background, seen_by_background)
+    first_requests = list(summaries)
+    assert [] in [node.source_ids for node in leaves(background)]
+
+    running = running or bind()
+    result = compress(running, held + turn(8, words=5))
+
+    new_requests = summaries[len(first_requests):]
+    assert not set(first_requests) & set(new_requests)
+    if changed:
+        assert any(held[8]["content"] in text for text in [*new_requests, text_of(result)])
 
 
-def stored_ids(engine):
-    rows = engine._store.get_session_messages_after(SESSION, after_store_id=0, limit=1000)
-    return [row["store_id"] for row in rows]
-
-
-@pytest.mark.parametrize("covered", [
-    [0, 2, 3, 4, 5, 6, 7],  # the leaf lacks a message in the middle
-    [4, 5, 6, 7],           # the leaf starts later
-    [0, 1],                 # the leaf ends before the result of its tool call
-])
-@pytest.mark.parametrize("compacted_before_bind", [False, True])
-def test_no_message_is_dropped_that_the_leaf_never_saw(new_engine, summaries, covered, compacted_before_bind):
+def test_leaf_without_a_digest_is_not_reused(new_engine, summaries):
     held = history(3)
     engine = new_engine(threshold=300, leaf_chunk_tokens=100_000)
     engine.ingest(list(held))
-    rows = stored_ids(engine)
-    publish_leaf(engine, [rows[index] for index in covered], [held[index] for index in covered])
-    if compacted_before_bind:
-        engine._last_compacted_store_id = rows[7]
+    rows = [row["store_id"] for row in engine._store.get_session_messages_after(SESSION, after_store_id=0, limit=8)]
+    engine._dag.add_node(SummaryNode(
+        session_id=SESSION, summary="from an earlier version", token_count=2,
+        source_token_count=count_messages_tokens(held[:8]), source_ids=rows, created_at=1.0))
 
     compress(engine, held)
 
     assert len(summaries) == 1
-    assert all(text in summaries[0] for text in ("ask-0", "result-0", "answer-0", "ask-1", "result-1", "answer-1"))
 
 
-def test_leaf_with_an_unlisted_message_is_reused(new_engine, summaries):
+def test_leaf_that_ends_before_a_tool_result_is_not_reused(new_engine, summaries):
     held = history(3)
-    engine = new_engine(threshold=300, leaf_chunk_tokens=100_000)
-    engine.ingest(list(held))
-    rows = stored_ids(engine)
-    # The summary was written from eight messages, but one of them had no known row.
-    publish_leaf(engine, [*rows[:3], *rows[4:8]], held[:8])
-    engine._last_compacted_store_id = rows[7]
+    running = new_engine(threshold=300, leaf_chunk_tokens=100_000)
+    running.ingest(list(held))
+    background = new_engine(threshold=300, leaf_chunk_tokens=100_000)
+    compress(background, held[:2] + history(1, start=5))
+    assert [node.source_ids for node in leaves(background)] == [[1, 2]]
 
-    result = compress(engine, held)
+    compress(running, held)
 
-    assert summaries == []
-    assert "ask-1" not in text_of(result) and "ask-2" in text_of(result)
+    assert len(summaries) == 2
+    assert "ask-0" in summaries[1] and "result-0" in summaries[1]
+
+
+def test_deleting_a_leaf_deletes_its_digest(new_engine, summaries):
+    engine = new_engine(threshold=300)
+    compress(engine, history(3))
+    assert engine._dag.get_leaves_with_source_digest(SESSION)
+
+    engine._dag.delete_session_nodes(SESSION)
+
+    assert engine._dag.connection.execute("SELECT COUNT(*) FROM lcm_leaf_source_digests").fetchone()[0] == 0
 
 
 def test_raw_cut_is_replaced_by_a_real_summary(new_engine, summaries, monkeypatch):
