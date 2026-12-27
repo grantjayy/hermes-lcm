@@ -22,6 +22,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A summary call that starts near the end of a threshold full sweep keeps its normal
+  timeout. LCM cut the timeout to the rest of the 300 seconds, so a call could get
+  less than a second. It then failed on every route, the host held healthy providers
+  as down, and the open summary circuit left the next compactions incomplete.
 - A summary of summaries is written from their whole text again. JSON escaping adds
   about 1% to ordinary text, and LCM took that as over budget: it cut the same amount
   out of the middle of the source, often through the first lines of a summary.

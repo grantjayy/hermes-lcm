@@ -2234,12 +2234,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             token_budget = min(token_budget, 12000)
 
             try:
-                timeout_seconds = self._config.summary_timeout_ms / 1000
-                if deadline is not None:
-                    remaining_seconds = deadline - time.monotonic()
-                    if remaining_seconds <= 0:
-                        raise TimeoutError("threshold full sweep time budget exhausted")
-                    timeout_seconds = min(timeout_seconds, remaining_seconds)
+                # The deadline decides whether a call starts, never how long it may
+                # stay silent. A call that starts with a second left would time out
+                # before the model can answer, and the host then holds the healthy
+                # provider and its fallbacks as down for every later summary.
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("threshold full sweep time budget exhausted")
                 summary_text, level = summarize_with_escalation(
                     text=serialized,
                     source_tokens=source_tokens,
@@ -2249,7 +2249,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     fallback_models=self._config.summary_fallback_models,
                     circuit_breaker=self._summary_circuit_breaker,
                     spend_guard=self._summary_spend_guard,
-                    timeout=timeout_seconds,
+                    timeout=self._config.summary_timeout_ms / 1000,
                     reasoning_effort=self._config.summary_reasoning_effort,
                     l2_budget_ratio=self._config.l2_budget_ratio,
                     l3_truncate_tokens=self._config.l3_truncate_tokens,
@@ -6292,8 +6292,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _run_pre_compaction_extraction(
         self,
         messages: List[Dict[str, Any]],
-        *,
-        timeout_seconds: Optional[float] = None,
     ) -> None:
         """Best-effort extraction of decisions before compaction."""
         try:
@@ -6308,11 +6306,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 output_path=output_path,
                 session_id=self._session_id or "",
                 model=extraction_model,
-                timeout=(
-                    timeout_seconds
-                    if timeout_seconds is not None
-                    else self._config.summary_timeout_ms / 1000
-                ),
+                timeout=self._config.summary_timeout_ms / 1000,
             )
         except Exception as e:
             logger.warning("Pre-compaction extraction failed (non-blocking): %s", e)
@@ -7017,12 +7011,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         combined_text = "\n\n---\n\n".join(node.summary for node in nodes)
         source_tokens = sum(node.token_count for node in nodes)
         token_budget = max(1000, int(source_tokens * 0.40))
-        timeout_seconds = self._config.summary_timeout_ms / 1000
-        if deadline is not None:
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds <= 0:
-                raise TimeoutError("threshold full sweep time budget exhausted")
-            timeout_seconds = min(timeout_seconds, remaining_seconds)
+        # As for a leaf: the deadline decides whether a call starts, not its timeout.
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("threshold full sweep time budget exhausted")
         summary_text, level = summarize_with_escalation(
             text=combined_text,
             source_tokens=source_tokens,
@@ -7032,7 +7023,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             fallback_models=self._config.summary_fallback_models,
             circuit_breaker=self._summary_circuit_breaker,
             spend_guard=self._summary_spend_guard,
-            timeout=timeout_seconds,
+            timeout=self._config.summary_timeout_ms / 1000,
             reasoning_effort=self._config.summary_reasoning_effort,
             l2_budget_ratio=self._config.l2_budget_ratio,
             l3_truncate_tokens=self._config.l3_truncate_tokens,

@@ -12251,30 +12251,98 @@ class TestEngineCompress:
         finally:
             instance.shutdown()
 
-    def test_threshold_full_sweep_caps_provider_timeout_to_remaining_wall_budget(self, tmp_path, monkeypatch):
+    def test_threshold_full_sweep_call_started_near_the_deadline_keeps_its_timeout(self, tmp_path, monkeypatch):
         config = LCMConfig(
-            summary_timeout_ms=300_000,
-            database_path=str(tmp_path / "lcm_threshold_sweep_timeout_cap.db"),
+            fresh_tail_count=2,
+            leaf_chunk_tokens=1,
+            threshold_full_sweep_enabled=True,
+            extraction_enabled=True,
+            extraction_output_path=str(tmp_path / "extractions"),
+            summary_timeout_ms=60_000,
+            database_path=str(tmp_path / "lcm_threshold_sweep_call_timeout.db"),
         )
         instance = LCMEngine(config=config)
         instance._session_id = "test-session"
-        observed_timeout = None
+        instance.threshold_tokens = 1
+        messages = [{"role": "system", "content": "system"}] + [
+            {"role": "user", "content": f"timed-{index} " + ("token " * 40)}
+            for index in range(5)
+        ] + [
+            {"role": "user", "content": "fresh"},
+            {"role": "assistant", "content": "answer"},
+        ]
+        clock = {"now": 0.0}
+        summary_timeouts = []
+        extraction_timeouts = []
 
         import hermes_lcm.engine as engine_module
+        import hermes_lcm.escalation as escalation_module
 
-        def capture_timeout(**kwargs):
-            nonlocal observed_timeout
-            observed_timeout = kwargs["timeout"]
-            return "bounded summary", 1
+        def summarize(prompt, max_tokens, model="", timeout=None):
+            summary_timeouts.append(timeout)
+            # The first summary leaves 0.7 s of the sweep, the second runs past its end.
+            clock["now"] = 299.3 if len(summary_timeouts) == 1 else 360.0
+            return "short summary"
 
-        monkeypatch.setattr(engine_module.time, "monotonic", lambda: 10.0)
-        monkeypatch.setattr(engine_module, "summarize_with_escalation", capture_timeout)
+        monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock["now"])
+        monkeypatch.setattr(escalation_module, "_call_llm_for_summary", summarize)
+        monkeypatch.setattr(
+            engine_module,
+            "extract_before_compaction",
+            lambda **kwargs: extraction_timeouts.append(kwargs["timeout"]),
+        )
         try:
-            instance._summarize_leaf_chunk_with_rescue(
-                [{"role": "user", "content": "synthetic input"}],
-                deadline=110.0,
+            instance.compress(messages, current_tokens=count_messages_tokens(messages))
+            telemetry = instance.get_status()["threshold_full_sweep"]
+
+            assert summary_timeouts == [60.0, 60.0]
+            assert extraction_timeouts == [60.0, 60.0]
+            assert telemetry["leaf_passes"] == 2
+            assert telemetry["stop_reason"] == "time_budget_exhausted"
+        finally:
+            instance.shutdown()
+
+    def test_threshold_full_sweep_condensation_near_the_deadline_keeps_its_timeout(self, tmp_path, monkeypatch):
+        config = LCMConfig(
+            summary_timeout_ms=60_000,
+            database_path=str(tmp_path / "lcm_threshold_sweep_condense_timeout.db"),
+        )
+        instance = LCMEngine(config=config)
+        instance._session_id = "test-session"
+        nodes = []
+        for index in range(2):
+            node = SummaryNode(
+                session_id="test-session",
+                depth=0,
+                summary=f"leaf {index} " + ("detail " * 40),
+                token_count=50,
+                source_token_count=100,
+                source_ids=[index + 1],
+                source_type="messages",
+                created_at=float(index),
             )
-            assert observed_timeout == 100.0
+            instance._dag.add_node(node)
+            nodes.append(node)
+        clock = {"now": 299.3}
+        timeouts = []
+
+        import hermes_lcm.engine as engine_module
+        import hermes_lcm.escalation as escalation_module
+
+        def summarize(prompt, max_tokens, model="", timeout=None):
+            timeouts.append(timeout)
+            return "short summary"
+
+        monkeypatch.setattr(engine_module.time, "monotonic", lambda: clock["now"])
+        monkeypatch.setattr(escalation_module, "_call_llm_for_summary", summarize)
+        try:
+            instance._condense_summary_nodes(nodes, deadline=300.0)
+            assert timeouts == [60.0]
+
+            clock["now"] = 300.0
+            with pytest.raises(TimeoutError):
+                instance._condense_summary_nodes(nodes, deadline=300.0)
+            assert timeouts == [60.0]
         finally:
             instance.shutdown()
 
