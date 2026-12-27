@@ -22,6 +22,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A compaction again makes progress when the chat already shows the summary of its
+  oldest messages. Hermes can put the previous reply back after a compaction. LCM then
+  reused the summary of that reply and stopped, Hermes put the reply back again, and
+  the turn lost one of its compaction attempts for nothing. Such messages are now
+  summarized again, as before the reuse of summaries.
 - A summary call that starts near the end of a threshold full sweep keeps its normal
   timeout. LCM cut the timeout to the rest of the 300 seconds, so a call could get
   less than a second. It then failed on every route, the host held healthy providers
