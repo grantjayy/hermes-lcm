@@ -29,6 +29,8 @@ _SERIALIZED_PROMPT_TRUNCATION_MARKER = (
     "\n\n[...source reduced to fit the serialized prompt budget...]\n\n"
 )
 
+_ESCAPE_ALLOWANCE_DIVISOR = 20
+
 
 def _serialize_untrusted_data_messages(
     *,
@@ -95,8 +97,12 @@ def _fit_single_source_to_serialized_budget(
         0,
         int(source_content_token_budget),
     )
+    # JSON escapes add about 1% to ordinary text. That is no reason to cut: only a
+    # source that escaping makes clearly larger than its budget gets shortened.
     if count_messages_tokens(messages) <= (
-        count_messages_tokens(untruncated_baseline_messages) + source_token_budget
+        count_messages_tokens(untruncated_baseline_messages)
+        + source_token_budget
+        + source_token_budget // _ESCAPE_ALLOWANCE_DIVISOR
     ):
         return messages
 

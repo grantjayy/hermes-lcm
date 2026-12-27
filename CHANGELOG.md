@@ -22,6 +22,13 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A summary of summaries is written from their whole text again. JSON escaping adds
+  about 1% to ordinary text, and LCM took that as over budget: it cut the same amount
+  out of the middle of the source, often through the first lines of a summary.
+  Only text that escaping makes more than 5% larger is still shortened.
+- A start no longer clears the flag of a damaged search index without a check. It
+  cleared the flag after it had started the background check, so a quick check lost
+  its own result. Now only a check that passes or a rebuild clears the flag.
 - A compaction no longer summarizes messages again that a published leaf already
   covers. Hermes can compact a nearly full chat in the background while a turn
   runs. The turn still held the raw messages, compacted them a second time, and
