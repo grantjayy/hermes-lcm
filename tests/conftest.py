@@ -10,6 +10,10 @@ from pathlib import Path
 
 import pytest
 
+# LCM refuses a database in a folder that the group can write. Under umask 0002, the
+# default of many Linux distributions, each folder that a test makes would be one.
+os.umask(0o022)
+
 
 @pytest.fixture
 def private_umask():
