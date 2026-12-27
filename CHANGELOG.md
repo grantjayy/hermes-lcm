@@ -29,6 +29,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 - A start no longer clears the flag of a damaged search index without a check. It
   cleared the flag after it had started the background check, so a quick check lost
   its own result. Now only a check that passes or a rebuild clears the flag.
+- A compaction no longer summarizes messages again that a published leaf already
+  covers. Hermes can compact a nearly full chat in the background while a turn
+  runs. The turn still held the raw messages, compacted them a second time, and
+  the chat then showed both summaries. The turn now reuses the existing leaves,
+  and makes no model call when they already bring it below the threshold.
 - One lost lock wait no longer blocks every later summary of a process. A write
   that failed with `database is locked` left its transaction open on the shared
   connection. After the next read and any commit from another connection, each
