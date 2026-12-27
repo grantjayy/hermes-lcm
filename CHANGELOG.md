@@ -13,6 +13,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 - `lcm.threshold_full_sweep_enabled` in `config.yaml` turns on the threshold full
   sweep for one profile. LCM now reads its `config.yaml` settings from the profile
   that loads it, also when one gateway process serves several profiles.
+- `lcm.kept_user_messages_max_tokens` in `config.yaml`, or
+  `LCM_KEPT_USER_MESSAGES_MAX_TOKENS`, keeps what people wrote word for word above the
+  summaries through every compaction. Before, LCM kept one message for one compaction,
+  and that was often a background result that the host had sent with the role `user`.
+  It is off by default.
 
 ### Changed
 

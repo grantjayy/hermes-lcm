@@ -242,6 +242,7 @@ environment variables:
 | `LCM_CONTEXT_THRESHOLD` | `0.35` | Fraction of the context window that triggers LCM compaction |
 | `LCM_FRESH_TAIL_COUNT` | `32` | Recent messages protected from compaction |
 | `LCM_FRESH_TAIL_MAX_TOKENS` | `0` | Optional token cap for the protected fresh tail (`0` disables it); always retains the newest message and complete assistant/tool-result groups |
+| `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` | `0` | Keep what people wrote word for word above the summaries, up to this many tokens, through every compaction (`0` keeps only the newest request that the fresh tail misses) |
 | `LCM_INCREMENTAL_MAX_DEPTH` | `3` | Max DAG condensation depth (`-1` = unlimited, `0` = leaf only); enables hierarchical summarization |
 | `LCM_LEAF_CHUNK_TOKENS` | `20000` | Raw-backlog floor before leaf compaction; with dynamic chunking enabled, the base chunk target |
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable chunk-sized leaf compaction passes instead of compacting the whole non-tail raw backlog per pass |
@@ -571,6 +572,10 @@ What the main knobs do:
   DAG earlier and reduce active prompt burn, but compact more often.
 - `LCM_FRESH_TAIL_COUNT` protects recent messages from compaction. Raise it if
   your agent often needs the last few tool calls or planning turns verbatim.
+- `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` (or `lcm.kept_user_messages_max_tokens` in a
+  profile's `config.yaml`) keeps what people wrote word for word above the summaries.
+  Turn it on, for example with `20000`, if the agent loses conditions or approvals
+  in long chats. The README explains what is kept and what gives way at the limit.
 - `LCM_LEAF_CHUNK_TOKENS` is the raw-backlog floor before a leaf compaction pass
   starts. With the default `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=false`, the pass
   compacts the whole non-tail raw backlog, not only a chunk of this size.

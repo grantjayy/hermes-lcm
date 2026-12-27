@@ -388,6 +388,7 @@ Most installs only need `plugins.enabled` and `context.engine: lcm`.
 | `LCM_CONTEXT_THRESHOLD` | `0.35` | Fraction of the context window that triggers LCM compaction |
 | `LCM_FRESH_TAIL_COUNT` | `32` | Recent messages protected from compaction |
 | `LCM_FRESH_TAIL_MAX_TOKENS` | `0` | Optional token cap for the protected fresh tail (`0` disables it); always retains the newest message and complete assistant/tool-result groups |
+| `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` | `0` | Keep what people wrote word for word above the summaries, up to this many tokens, through every compaction (`0` keeps only the newest request that the fresh tail misses). See [below](#keep-what-people-wrote) |
 | `LCM_INCREMENTAL_MAX_DEPTH` | `3` | Max DAG condensation depth (`-1` = unlimited, `0` = leaf only); enables hierarchical summarization |
 | `LCM_LEAF_CHUNK_TOKENS` | `20000` | Raw-backlog floor before leaf compaction; with dynamic chunking enabled, the base chunk target |
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable chunk-sized leaf compaction passes instead of compacting the whole non-tail raw backlog per pass |
@@ -403,6 +404,46 @@ When `LCM_FRESH_TAIL_MAX_TOKENS` is enabled, the protected suffix must satisfy
 both the message-count and token bounds. The newest message is never dropped,
 and a boundary that would begin inside an assistant tool-call/result group is
 moved back to that assistant even when doing so exceeds a configured bound.
+
+#### Keep what people wrote
+
+Summaries paraphrase, so a condition inside a request or an approval can get lost.
+With `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` above `0`, each compaction also puts the
+messages that people sent in the chat above the summaries: oldest first, word for
+word, without those that the fresh tail still shows.
+
+A short reply such as "Approved" comes with the end of what it answers: the agent's
+reply right above it, or what a direct reply points to. If that is not certain, there
+is no quote, because an older question in its place could turn a "yes" into an
+approval of something else. So a short reply has none if anyone said anything in
+between, if it had waited while the agent worked, after a failed turn, or if the app
+passes on only a cut preview of what it points to.
+
+- LCM reads the messages from the host's `state.db`, which records who wrote what.
+  Background results, reminders and other text from the host are left out. So are
+  the context that a chat platform puts in front of a message, the memory that the
+  host adds to one with pictures, and the text of a skill that was called by name.
+  A file that came with a message is named by its path, outside the words. If LCM
+  cannot read the record, or no person writes in the chat (cron jobs, Kanban
+  workers, subagents), it keeps only the newest request, as with `0`.
+- Ignore patterns and redaction get each message and each quoted reply in full,
+  before anything is cut from it. While one of them is on, a direct reply has no
+  quote: what it points to can be a part of a message, without the label that marks a
+  secret in it.
+- Over the limit, the quotes give way first, then the middle of long later
+  messages, then the oldest messages after the first one. The first message stays.
+  Each cut is marked, and `lcm_grep` finds the full text.
+- Text in a message that looks like a tag of the block or like the label of a summary
+  gets a space, so that it cannot pass as one. An old confirmation such as "confirm
+  reboot" shows as the host's note that it has expired. The host replaces every row
+  that holds one, and this row also has the summaries.
+- The block changes only at a compaction, so the provider's prompt cache stays
+  valid in between.
+- A host that starts a new session id at each compaction gives LCM only the
+  messages of the current id.
+
+`lcm.kept_user_messages_max_tokens` in `config.yaml` sets it for one profile. The
+environment variable wins when both are set. `20000` is a good value for long chats.
 
 ### Filtering and storage settings
 
