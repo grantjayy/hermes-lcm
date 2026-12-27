@@ -59,6 +59,7 @@ prompt, and its bytes get duplicated into every SQLite backup and WAL file.
 | Historical backfill (dry-run first) | Old sessions' already-stored giant outputs can be externalized after the fact | Existing bloated databases get the same relief as new traffic |
 | Externalized payload search | `lcm_grep(content_scope='externalized'\|'both')` searches payload prefixes, bounded (≤256 files, ≤512KB scanned per file) | "Which run printed that error?" works even after the output left the prompt |
 | Fresh-tail token cap | `LCM_FRESH_TAIL_MAX_TOKENS` caps the protected tail by tokens, not just message count | One giant recent tool result can no longer pin the whole budget; complete assistant/tool groups are always kept intact |
+| Kept user messages | `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` keeps what people wrote word for word above the summaries, through every compaction | A condition inside a request or an approval stays exact instead of being paraphrased |
 | Threshold full sweep | At threshold, one synchronous bounded sweep drains chunked raw backlog before publishing a single new prefix | Long-idle sessions catch up in one pass instead of thrashing repeated compactions |
 
 Failure posture: externalization is fail-open (if a write fails, the provider

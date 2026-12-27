@@ -259,17 +259,27 @@ def test_lcm_status_json_reports_effective_config_sources(tmp_path, monkeypatch)
     assert "fresh_tail_count" in payload["ignored_config_yaml_lcm_keys"]
 
 
-def test_full_sweep_setting_comes_from_the_profile_that_loads_the_plugin(tmp_path, monkeypatch):
-    launch_home, profile_home, invalid_home = (tmp_path / name for name in ("launch", "profile", "invalid"))
+@pytest.mark.parametrize(
+    ("name", "value", "default", "invalid_values"),
+    [
+        ("threshold_full_sweep_enabled", True, False, ["many", 1]),
+        ("kept_user_messages_max_tokens", 20_000, 0, ["many", True, -1]),
+    ],
+)
+def test_a_profile_setting_comes_from_the_profile_that_loads_the_plugin(
+    tmp_path, monkeypatch, name, value, default, invalid_values
+):
+    env = f"LCM_{name.upper()}"
+    launch_home, profile_home, invalid_home = (tmp_path / home for home in ("launch", "profile", "invalid"))
     for home, text in (
         (launch_home, "lcm:\n  context_threshold: 0.61\n"),
-        (profile_home, "lcm:\n  threshold_full_sweep_enabled: true\n"),
-        (invalid_home, "lcm:\n  threshold_full_sweep_enabled: many\n"),
+        (profile_home, f"lcm:\n  {name}: {json.dumps(value)}\n"),
+        (invalid_home, ""),
     ):
         home.mkdir()
         (home / "config.yaml").write_text(text)
     monkeypatch.setenv("HERMES_HOME", str(launch_home))
-    monkeypatch.delenv("LCM_THRESHOLD_FULL_SWEEP_ENABLED", raising=False)
+    monkeypatch.delenv(env, raising=False)
     host = ModuleType("hermes_cli.config")
     monkeypatch.setitem(sys.modules, "hermes_cli", ModuleType("hermes_cli"))
     monkeypatch.setitem(sys.modules, "hermes_cli.config", host)
@@ -279,16 +289,18 @@ def test_full_sweep_setting_comes_from_the_profile_that_loads_the_plugin(tmp_pat
         return LCMConfig.from_env()
 
     profile = load(profile_home)
-    assert profile.threshold_full_sweep_enabled is True
-    assert profile.config_sources["threshold_full_sweep_enabled"] == "config_yaml:lcm.threshold_full_sweep_enabled"
+    assert getattr(profile, name) == value
+    assert profile.config_sources[name] == f"config_yaml:lcm.{name}"
     assert profile.ignored_config_yaml_lcm_keys == []
-    assert load(launch_home).threshold_full_sweep_enabled is False
-    invalid = load(invalid_home)
-    assert invalid.threshold_full_sweep_enabled is False
-    assert any("threshold_full_sweep_enabled" in warning for warning in invalid.config_source_warnings)
+    assert getattr(load(launch_home), name) == default
+    for invalid_value in invalid_values:
+        (invalid_home / "config.yaml").write_text(f"lcm:\n  {name}: {json.dumps(invalid_value)}\n")
+        invalid = load(invalid_home)
+        assert getattr(invalid, name) == default
+        assert any(name in warning for warning in invalid.config_source_warnings)
 
-    monkeypatch.setenv("LCM_THRESHOLD_FULL_SWEEP_ENABLED", "false")
-    assert load(profile_home).threshold_full_sweep_enabled is False
+    monkeypatch.setenv(env, json.dumps(default))
+    assert getattr(load(profile_home), name) == default
 
 
 def test_lcm_status_does_not_report_invalid_env_as_effective_source(tmp_path, monkeypatch):

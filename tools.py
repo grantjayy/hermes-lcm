@@ -6497,6 +6497,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "config": {
             "fresh_tail_count": engine._config.fresh_tail_count,
             "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
+            "kept_user_messages_max_tokens": engine._config.kept_user_messages_max_tokens,
             "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
             "dynamic_leaf_chunk_enabled": engine._config.dynamic_leaf_chunk_enabled,
             "dynamic_leaf_chunk_max": engine._config.dynamic_leaf_chunk_max,

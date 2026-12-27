@@ -130,7 +130,7 @@ from .fresh_tail import FreshTailBoundary, resolve_fresh_tail_boundary
 from .message_patterns import compile_message_patterns, matches_message_pattern
 from .aux_session import AuxiliarySessionMixin
 from .placeholder_ledger import PlaceholderLedgerMixin
-from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _SUMMARY_LABEL_RE
 from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
@@ -147,14 +147,10 @@ from .sqlite_util import (
 )
 from .store import MessageStore, _normalize_observed_at
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
+from .user_messages import KEPT_MESSAGES_OPENING, is_from_person, read_user_messages, render_user_messages
 from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
-
-# The label that assembly puts above each summary.
-_SUMMARY_LABEL_RE = re.compile(
-    r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node (\d+)\)\]"
-)
 
 
 @dataclass(frozen=True)
@@ -7190,6 +7186,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
     def _sanitize_active_preserved_objective_message(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        if str(message.get("content") or "").startswith(KEPT_MESSAGES_OPENING):
+            # Protected one message at a time when it was built. An open tag that a person
+            # quoted would cut every later message and the summaries below them.
+            return message
         sanitized_content = self._sanitized_preserved_objective_context_content(message)
         if not sanitized_content or sanitized_content == message.get("content"):
             return message
@@ -7216,6 +7216,52 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             role=str(message.get("role") or "user"),
         )
         return f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\n{content}"
+
+    def _kept_user_messages_part(
+        self,
+        visible: List[Dict[str, Any]],
+        summary_budget: Optional[int],
+    ) -> Optional[str]:
+        """Return the messages from people that ``visible`` does not show, word for word.
+
+        An empty string means that there are none. ``None`` means that this chat keeps
+        the single objective: the setting is off, no person writes here, or the host's
+        record cannot be read. Only a compaction assembles the context, so the block and
+        the provider's cache of it stay valid until the next one.
+        """
+        limit = self._config.kept_user_messages_max_tokens
+        if limit <= 0:
+            return None
+        if summary_budget is not None:
+            limit = min(limit, summary_budget // 2)
+        try:
+            messages = read_user_messages(self._state_db_path(), self._session_id)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning("LCM could not read this chat's messages from the host: %s", exc)
+            return None
+        if messages is None:
+            return None
+
+        def protect(text: str) -> str:
+            return protect_inline_payloads_in_text(
+                text,
+                role="user",
+                session_id=self._session_id,
+                field_path="kept_user_messages.content",
+                config=self._config,
+                hermes_home=self._hermes_home,
+            )
+
+        shown = {uid for msg in visible for uid in (msg.get("message_uid"), *(msg.get("_absorbed_message_uids") or ()))}
+        kept = [
+            replace(message, text=protect(message.text), answered=protect(message.answered))
+            for message in messages
+            if message.uid not in shown
+            and not self._matches_ignore_message_patterns({"role": "user", "content": message.text})
+        ]
+        # The host has not saved the newest message yet when it compacts before a turn.
+        newest_is_below = any(message.uid in shown for message in messages) or any(map(is_from_person, visible))
+        return render_user_messages(kept, limit, newest_is_here=not newest_is_below)
 
     def _latest_user_context_anchor(
         self,
@@ -7469,7 +7515,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 tail_token_total += msg_tokens
             tail_selected = list(reversed(kept_tail_reversed))
             summary_budget = max(0, assembly_cap - used - tail_token_total)
-        if anchor_source is not None:
+        kept_messages = self._kept_user_messages_part(tail_selected, summary_budget)
+        if kept_messages is not None:
+            anchor_part = kept_messages or None
+        elif anchor_source is not None:
             anchor_part = self._latest_user_context_anchor(anchor_source, tail_selected)
 
         # Collect DAG summaries — highest depth first for context hierarchy
@@ -7572,9 +7621,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 if _PRESERVED_OBJECTIVE_CONTEXT_PREFIX not in content:
                     trimmed_result.append(msg)
                     continue
+                # A kept message can contain the separator, so its block goes as a whole.
                 parts = [
-                    part for part in content.split("\n\n---\n\n")
-                    if not part.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
+                    part for part in content.removeprefix(anchor_part).split("\n\n---\n\n")
+                    if part and not part.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
                 ]
                 if parts:
                     trimmed = msg.copy()

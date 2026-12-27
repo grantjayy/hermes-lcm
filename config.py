@@ -211,6 +211,7 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
     "summary_reasoning_effort",
     "expansion_reasoning_effort",
     "threshold_full_sweep_enabled",
+    "kept_user_messages_max_tokens",
 }
 
 
@@ -348,6 +349,7 @@ class _EnvFieldSpec:
 ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("fresh_tail_count", "LCM_FRESH_TAIL_COUNT", int),
     _EnvFieldSpec("fresh_tail_max_tokens", "LCM_FRESH_TAIL_MAX_TOKENS", int),
+    _EnvFieldSpec("kept_user_messages_max_tokens", "LCM_KEPT_USER_MESSAGES_MAX_TOKENS", int),
     _EnvFieldSpec("leaf_chunk_tokens", "LCM_LEAF_CHUNK_TOKENS", int),
     _EnvFieldSpec("context_threshold", "LCM_CONTEXT_THRESHOLD", float),
     _EnvFieldSpec("incremental_max_depth", "LCM_INCREMENTAL_MAX_DEPTH", int),
@@ -487,6 +489,11 @@ class LCMConfig:
     fresh_tail_count: int = 32
     # Optional token cap for the protected suffix (0 = disabled)
     fresh_tail_max_tokens: int = 0
+
+    # -- Messages from people ---
+    # Keep what people wrote word for word above the summaries, up to this many
+    # tokens (0 = keep only the newest objective that the fresh tail misses)
+    kept_user_messages_max_tokens: int = 0
 
     # -- Compaction thresholds ---
     # Max source tokens in a leaf chunk before summarization triggers
@@ -910,18 +917,21 @@ class LCMConfig:
             parser = _PARSER_BY_TYPE[spec.py_type]
             setattr(c, spec.name, parser(spec.env_key, getattr(c, spec.name)))
 
-        # The environment is shared by every profile in one gateway, so the sweep
-        # can also be turned on per profile. The environment variable still wins.
+        # The environment is shared by every profile in one gateway, so these can
+        # also be set per profile. The environment variable still wins.
         lcm_yaml = _load_hermes_config_yaml().get("lcm")
-        sweep = lcm_yaml.get("threshold_full_sweep_enabled") if isinstance(lcm_yaml, dict) else None
-        if sweep is not None and "LCM_THRESHOLD_FULL_SWEEP_ENABLED" not in os.environ:
-            if isinstance(sweep, bool):
-                c.threshold_full_sweep_enabled = sweep
-                _record("threshold_full_sweep_enabled", "config_yaml:lcm.threshold_full_sweep_enabled")
+        for name, is_valid, expected in (
+            ("threshold_full_sweep_enabled", lambda v: isinstance(v, bool), "true or false"),
+            ("kept_user_messages_max_tokens", lambda v: type(v) is int and v >= 0, "a whole number from 0"),
+        ):
+            value = lcm_yaml.get(name) if isinstance(lcm_yaml, dict) else None
+            if value is None or f"LCM_{name.upper()}" in os.environ:
+                continue
+            if is_valid(value):
+                setattr(c, name, value)
+                _record(name, f"config_yaml:lcm.{name}")
             else:
-                config_source_warnings.append(
-                    "lcm.threshold_full_sweep_enabled in config.yaml is not true or false and is ignored"
-                )
+                config_source_warnings.append(f"lcm.{name} in config.yaml is not {expected} and is ignored")
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = os.environ.get("LCM_SENSITIVE_PATTERNS")

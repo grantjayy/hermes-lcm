@@ -57,6 +57,7 @@ Plugin surface
 Engine
   engine.py              LCMEngine orchestrator (composes the mixins below)
   compaction.py          CompactionMixin — should_compress / compress leaf pipeline
+  user_messages.py       what people wrote, read from the host and kept above the summaries
   reconcile.py           ReconcileMixin — post-restart ingest-cursor reconciliation and replay identity
   aux_session.py         AuxiliarySessionMixin — auxiliary session id / context metadata helpers
   placeholder_ledger.py  PlaceholderLedgerMixin — ignored-active-replay placeholder bookkeeping

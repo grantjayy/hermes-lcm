@@ -54,6 +54,11 @@ logger = logging.getLogger(__name__)
 
 _PRESERVED_OBJECTIVE_CONTEXT_PREFIX = "[Current user objective preserved from compacted history]"
 
+# The label that assembly puts above each summary.
+_SUMMARY_LABEL_RE = re.compile(
+    r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node (\d+)\)\]"
+)
+
 # A short rebound batch is indistinguishable from a deliberate delta that
 # legitimately repeats durable content (a "retry" turn, a fresh singleton
 # quirk).  The engine's existing contract preserves those, so the multiset
