@@ -7234,31 +7234,29 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return None
         if summary_budget is not None:
             limit = min(limit, summary_budget // 2)
-        try:
-            messages = read_user_messages(self._state_db_path(), self._session_id)
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            logger.warning("LCM could not read this chat's messages from the host: %s", exc)
-            return None
-        if messages is None:
-            return None
 
-        def protect(text: str) -> str:
+        def clean(role: str, text: str) -> str:
+            if self._matches_ignore_message_patterns({"role": role, "content": text}):
+                return ""
             return protect_inline_payloads_in_text(
                 text,
-                role="user",
+                role=role,
                 session_id=self._session_id,
                 field_path="kept_user_messages.content",
                 config=self._config,
                 hermes_home=self._hermes_home,
             )
 
+        try:
+            messages = read_user_messages(self._state_db_path(), self._session_id, clean)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning("LCM could not read this chat's messages from the host: %s", exc)
+            return None
+        if messages is None:
+            return None
+
         shown = {uid for msg in visible for uid in (msg.get("message_uid"), *(msg.get("_absorbed_message_uids") or ()))}
-        kept = [
-            replace(message, text=protect(message.text), answered=protect(message.answered))
-            for message in messages
-            if message.uid not in shown
-            and not self._matches_ignore_message_patterns({"role": "user", "content": message.text})
-        ]
+        kept = [message for message in messages if message.uid not in shown]
         # The host has not saved the newest message yet when it compacts before a turn.
         newest_is_below = any(message.uid in shown for message in messages) or any(map(is_from_person, visible))
         return render_user_messages(kept, limit, newest_is_here=not newest_is_below)

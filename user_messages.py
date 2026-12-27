@@ -19,7 +19,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _SUMMARY_LABEL_RE
 from .tokens import count_tokens
@@ -44,8 +44,22 @@ _HOST_TEXT = (
 _BATCH_LABEL_RE = re.compile(r"^\[(User message|Internal notification, not user input)\]\n", re.MULTILINE)
 _STEER_MARKER_RE = re.compile(r"\[OUT-OF-BAND USER MESSAGE[^\]]*\]\n?|\n?\[/OUT-OF-BAND USER MESSAGE\]")
 _NOTE_RE = re.compile(r"\[Note: [^\n]*\]\n\n")
-# One line for each file that came with the message. They stand above the pasted context.
-_FILE_NOTES_RE = re.compile(r"(?:\[The user (?:sent|attached) [^\n]*\]\n\n)*")
+# Notes about the files that came with a message. Above the words they can describe a picture on many lines;
+# then the last line names its file. Below the words, each file has a line.
+_FILES_ABOVE_RE = re.compile(r"(?:\[The user (?:sent|attached) (?:an image\b[\s\S]*image_url: )?[^\n]*\]\s*)*")
+_FILES_BELOW_RE = re.compile(
+    r"(?:(?:^|\n\n?)\[(?:(?:Image|Audio|Video) attached|Video frames from|User sent|screenshot|audio omitted)\b[^\n]*\])+\s*\Z"
+)
+_FILE_PATH_RE = re.compile(
+    r"\b(?:at|attached|image_url|User sent [a-z ]+): ((?:[/~]|\w+:[/\\])[^\n]+?)(?:\. Its | \||(?: ~)?\]$)", re.MULTILINE
+)
+_NO_CAPTION = ("What do you see in this image?", "What's in this attachment?")
+# A skill that a person called: the host puts its whole text in the place of "/name".
+_SKILL_CALL_RE = re.compile(r'\[IMPORTANT: The user has invoked the "([^"\n]+)" skill, ')
+_SKILL_INSTRUCTION = "The user has provided the following instruction alongside the skill invocation: "
+_SKILL_RUNTIME_NOTE = "\n\n[Runtime note:"
+# Any other text with this opening is a notice that lost its mark, or skills that a channel or a bundle loads.
+_HOST_NOTICE = "[IMPORTANT: "
 _REPLY_POINTER_RE = re.compile(
     r"\[Replying to(?: your previous message| an earlier scheduled cron delivery \([^)\n]*\))?: "
     r'"(.*?)"\]\n\n',
@@ -61,8 +75,8 @@ _END_OF_PASTED_CONTEXT = "\n[New message]\n"
 
 _SHORT_REPLY_CHARS = 200
 _ANSWERED_CHARS = 2_000
-# What a full block keeps of (an answered message, a later message); 0 keeps all of a later message.
-_STEPS = ((_ANSWERED_CHARS, 0), (500, 0), (500, 2_000), (0, 2_000))
+# What a full block keeps of (an answered message, a later message); None keeps all of a later message.
+_STEPS = ((_ANSWERED_CHARS, None), (500, None), (0, None), (500, 2_000), (0, 2_000))
 _GAP_TOKENS = 80
 
 KEPT_MESSAGES_OPENING = (
@@ -85,7 +99,8 @@ class UserMessage:
     uid: Any
     sent_at: float
     text: str
-    answered: str = ""
+    answered: str = ""  # the whole message that a short reply answers
+    files: str = ""
 
 
 def _plain_text(content: Any) -> str:
@@ -103,33 +118,45 @@ def _plain_text(content: Any) -> str:
     return "\n".join(text for text in texts if isinstance(text, str))
 
 
-def person_words(text: str, people_in_batch: int = 1) -> tuple[str, str]:
-    """Return what a person typed and the message it replies to, without what the host put around it.
+def person_words(text: str, people_in_batch: int = 1) -> tuple[str, str, str]:
+    """Return what a person typed, the message it replies to and the files that came with it.
 
-    Both are empty for text that the host wrote.
+    What the host put around the words is left out. All three are empty for text that the host wrote.
     """
     text = text.strip()
     if text.startswith(_HOST_TEXT) or _SUMMARY_LABEL_RE.match(text):
-        return "", ""
+        return "", "", ""
     if _BATCH_LABEL_RE.match(text):
         parts = _BATCH_LABEL_RE.split(text)[1:]
         own = [person_words(body) for label, body in zip(parts[::2], parts[1::2]) if label == "User message"]
         if len(own) > people_in_batch:
             # A notice quotes text from outside that has this label. Nothing tells the parts apart.
-            return "", ""
-        return "\n\n".join(words for words, _ in own if words), next((said for _, said in reversed(own) if said), "")
+            return "", "", ""
+        words, said, sent = zip(*own) if own else ((), (), ())
+        return "\n\n".join(filter(None, words)), next(filter(None, reversed(said)), ""), ", ".join(filter(None, sent))
     text = _STEER_MARKER_RE.sub("", text).strip()
     if note := _NOTE_RE.match(text):
         text = text[note.end():]
-    files = _FILE_NOTES_RE.match(text)[0]
-    text = text[len(files):]
+    if skill := _SKILL_CALL_RE.match(text):
+        instruction = text.rpartition(_SKILL_INSTRUCTION)[2] if _SKILL_INSTRUCTION in text else ""
+        return f"/{skill[1]} {instruction.partition(_SKILL_RUNTIME_NOTE)[0]}".strip(), "", ""
+    if text.startswith(_HOST_NOTICE):
+        return "", "", ""
+    notes = _FILES_ABOVE_RE.match(text)[0]
+    text = text[len(notes):]
     pointer = _REPLY_POINTER_RE.match(text)
     if pointer:
         text = text[pointer.end():]
     if pointer or text.startswith(_PASTED_CONTEXT):
         # The last label is the host's: other people's messages, which can contain it too, come before.
         text = text.rpartition(_END_OF_PASTED_CONTEXT)[2]
-    return (files + text).strip(), pointer[1].strip() if pointer else ""
+    if below := _FILES_BELOW_RE.search(text):
+        notes += below[0]
+        text = text[: below.start()]
+        if text.strip() in _NO_CAPTION:
+            text = ""
+    files = ", ".join(dict.fromkeys(_FILE_PATH_RE.findall(notes)))
+    return text.strip(), pointer[1].strip() if pointer else "", files
 
 
 def is_from_person(message: dict[str, Any]) -> bool:
@@ -137,22 +164,21 @@ def is_from_person(message: dict[str, Any]) -> bool:
     return (
         message.get("role") == "user"
         and (message.get("display_kind") or _STEER_KIND) == _STEER_KIND
-        and bool(person_words(_plain_text(message.get("content")))[0])
+        and any(person_words(_plain_text(message.get("content"))))
     )
 
 
-def _people_in_batch(metadata: str | None) -> int:
-    """Return how many messages from people the host joined into one row."""
+def _metadata(stored: str | None) -> dict[str, Any]:
     try:
-        submissions = json.loads(metadata or "{}").get("submission_ids")
-    except (AttributeError, ValueError):
-        submissions = None
-    return len(submissions) if isinstance(submissions, list) and submissions else 1
+        metadata = json.loads(stored or "{}")
+    except ValueError:
+        metadata = None
+    return metadata if isinstance(metadata, dict) else {}
 
 
-def _reply_before(db: sqlite3.Connection, session_id: str, row_id: int) -> str:
+def _reply_before(db: sqlite3.Connection, session_id: str, row_id: int, clean: Callable[[str, str], str]) -> str:
     """Return the last visible reply before this row. A reply counts while any copy of it does."""
-    row = db.execute(
+    rows = db.execute(
         f"""
         SELECT content FROM messages AS reply
         WHERE session_id = ? AND id < ? AND role = 'assistant' AND COALESCE(display_kind, '') = ''
@@ -161,16 +187,20 @@ def _reply_before(db: sqlite3.Connection, session_id: str, row_id: int) -> str:
               SELECT 1 FROM messages AS copy
               WHERE copy.session_id = reply.session_id AND copy.message_uid = reply.message_uid
                 AND (copy.active OR copy.compacted)))
-        ORDER BY id DESC LIMIT 1
+        ORDER BY id DESC
         """,
         (session_id, row_id, *_SILENT_REPLIES),
-    ).fetchone()
-    return _plain_text(row["content"]).strip() if row else ""
+    )
+    return next(filter(None, (clean("assistant", _plain_text(row["content"]).strip()) for row in rows)), "")
 
 
-def read_user_messages(state_db: Path, session_id: str) -> list[UserMessage] | None:
+def read_user_messages(
+    state_db: Path, session_id: str, clean: Callable[[str, str], str] = lambda role, text: text
+) -> list[UserMessage] | None:
     """Return every message that a person sent in this chat, oldest first.
 
+    ``clean`` gets the role and the text of a stored message and returns what the context may show of it, which is
+    nothing for an ignored message. It always sees the whole text: a part can lack what marks a secret in it.
     ``None`` means that no person writes in this chat, or that the host does not know it.
     """
     with closing(sqlite3.connect(f"{state_db.resolve().as_uri()}?mode=ro", uri=True)) as db:
@@ -180,7 +210,7 @@ def read_user_messages(state_db: Path, session_id: str) -> list[UserMessage] | N
             return None
         copies: dict[Any, list[sqlite3.Row]] = {}
         for row in db.execute(
-            "SELECT id, message_uid, display_kind, _compressed_summary, active, compacted, timestamp"
+            "SELECT id, message_uid, display_kind, _compressed_summary, active, compacted, observed, timestamp"
             " FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id",
             (session_id,),
         ):
@@ -192,6 +222,7 @@ def read_user_messages(state_db: Path, session_id: str) -> list[UserMessage] | N
             original, newest = rows[0], rows[-1]
             if (
                 original["_compressed_summary"]
+                or original["observed"]  # said in a group, but not to the agent
                 or any((row["display_kind"] or _STEER_KIND) != _STEER_KIND for row in rows)
                 or not (newest["active"] or newest["compacted"])  # the person took it back
             ):
@@ -199,16 +230,24 @@ def read_user_messages(state_db: Path, session_id: str) -> list[UserMessage] | N
             body = db.execute(
                 "SELECT content, display_metadata FROM messages WHERE id = ?", (original["id"],)
             ).fetchone()
-            text, answered = person_words(_plain_text(body["content"]), _people_in_batch(body["display_metadata"]))
+            metadata = _metadata(body["display_metadata"])
+            text = clean("user", _plain_text(body["content"]))
+            if text and isinstance(metadata.get("typed_ask"), str):
+                # The host adds recalled memory and notes to a message with pictures. This is what came before them.
+                text = clean("user", metadata["typed_ask"])
+            batch = metadata.get("submission_ids")
+            text, answered, files = person_words(text, len(batch) if isinstance(batch, list) and batch else 1)
             # Hosts have given copies a new id. Such a copy has the time and the words of its original.
             if not text or (original["timestamp"], text) in seen:
                 continue
             seen.add((original["timestamp"], text))
             if len(text) > _SHORT_REPLY_CHARS:
                 answered = ""
+            elif not answered and isinstance(metadata.get("reply_to"), dict):
+                answered = clean("assistant", str(metadata["reply_to"].get("excerpt") or ""))
             elif not answered:
-                answered = _reply_before(db, session_id, original["id"])
-            messages.append(UserMessage(uid, original["timestamp"], text, answered[-_ANSWERED_CHARS:]))
+                answered = _reply_before(db, session_id, original["id"], clean)
+            messages.append(UserMessage(uid, original["timestamp"], text, answered, files))
         return messages
 
 
@@ -223,17 +262,36 @@ def _shorten(text: str, limit: int) -> str:
     )
 
 
+def _without_old_confirmation(text: str) -> str:
+    """Put the host's note in the place of an old "confirm reboot", as the host does in its own history.
+
+    The host replaces every row that still has one. In this block, that would take the summaries below with it.
+    """
+    try:
+        from agent.replay_cleanup import strip_stale_dangerous_confirmations
+    except ImportError:  # a host without this rule
+        return text
+    row = {"role": "user", "content": text, "timestamp": 0}
+    return strip_stale_dangerous_confirmations([row], now=time.time())[0]["content"]
+
+
 def _sent(message: UserMessage) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(message.sent_at))
 
 
 def _entry(message: UserMessage, answered_chars: int) -> str:
     answered = message.answered
-    if len(answered) > answered_chars:
-        answered = "… " + answered[-answered_chars:].partition(" ")[2] if answered_chars else ""
-    answered, text = (_STRUCTURE_RE.sub(r"\g<0> ", part) for part in (answered, message.text))
+    if not answered_chars:
+        answered = ""
+    elif len(answered) > answered_chars:
+        end = answered[-answered_chars:]
+        answered = "… " + (end.partition(" ")[2] or end)
+    answered, text, files = (
+        _STRUCTURE_RE.sub(r"\g<0> ", _without_old_confirmation(part)) for part in (answered, message.text, message.files)
+    )
     quote = f"<answers>{answered}</answers>\n" if answered else ""
-    return f'<user_message sent="{_sent(message)}">\n{quote}{text}\n</user_message>'
+    attached = ' files="{}"'.format(files.replace('"', "'")) if files else ""
+    return f'<user_message sent="{_sent(message)}"{attached}>\n{quote}{text}\n</user_message>'
 
 
 def render_user_messages(messages: Sequence[UserMessage], max_tokens: int, *, newest_is_here: bool = False) -> str:

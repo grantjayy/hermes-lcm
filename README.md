@@ -414,15 +414,21 @@ word, without those that the fresh tail still shows. A short reply such as
 "Approved" comes with the end of the message it answers.
 
 - LCM reads the messages from the host's `state.db`, which records who wrote what.
-  Background results, reminders and other text from the host are left out. So is
-  the context that a chat platform puts in front of a message. If LCM cannot read
-  the record, or no person writes in the chat (cron jobs, Kanban workers,
-  subagents), it keeps only the newest request, as with `0`.
+  Background results, reminders and other text from the host are left out. So are
+  the context that a chat platform puts in front of a message, the memory that the
+  host adds to one with pictures, and the text of a skill that was called by name.
+  A file that came with a message is named by its path, outside the words. If LCM
+  cannot read the record, or no person writes in the chat (cron jobs, Kanban
+  workers, subagents), it keeps only the newest request, as with `0`.
+- Ignore patterns and redaction get each message and each quoted answer in full,
+  before anything is cut from it.
 - Over the limit, quoted answers give way first, then the middle of long later
   messages, then the oldest messages after the first one. The first message stays.
   Each cut is marked, and `lcm_grep` finds the full text.
 - Text in a message that looks like a tag of the block or like the label of a summary
-  gets a space, so that it cannot pass as one.
+  gets a space, so that it cannot pass as one. An old confirmation such as "confirm
+  reboot" shows as the host's note that it has expired. The host replaces every row
+  that holds one, and this row also has the summaries.
 - The block changes only at a compaction, so the provider's prompt cache stays
   valid in between.
 - A host that starts a new session id at each compaction gives LCM only the
