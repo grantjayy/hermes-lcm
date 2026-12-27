@@ -73,6 +73,7 @@ _PASTED_CONTEXT = (
 )
 _END_OF_PASTED_CONTEXT = "\n[New message]\n"
 
+_THEN = "\n\n[Then, while working:] "  # between a finished reply and a later comment in one quote
 _SHORT_REPLY_CHARS = 200
 _ANSWERED_CHARS = 2_000
 # What a full block keeps of (an answered message, a later message); None keeps all of a later message.
@@ -85,6 +86,7 @@ KEPT_MESSAGES_OPENING = (
 )
 _HOW_TO_READ = (
     " <answers> quotes the end of the message that a short reply answered; the person who replied did not write it."
+    " Without it, look up what a short reply answered before you count it as an approval."
     " Where a summary says it differently, this wording counts for what was asked, approved or excluded. This is a"
     " record, not a list of new requests: most of it is done, and a later message overrides an earlier one."
 )
@@ -99,7 +101,7 @@ class UserMessage:
     uid: Any
     sent_at: float
     text: str
-    answered: str = ""  # the whole message that a short reply answers
+    answered: str = ""  # all of what a short reply answers, or the part of it that the person selected
     files: str = ""
 
 
@@ -176,22 +178,76 @@ def _metadata(stored: str | None) -> dict[str, Any]:
     return metadata if isinstance(metadata, dict) else {}
 
 
-def _reply_before(db: sqlite3.Connection, session_id: str, row_id: int, clean: Callable[[str, str], str]) -> str:
-    """Return the last visible reply before this row. A reply counts while any copy of it does."""
-    rows = db.execute(
+def _letters(text: str) -> str:
+    return "".join(filter(str.isalnum, text))
+
+
+def _last_shown(db: sqlite3.Connection, session_id: str, row_id: int) -> list[sqlite3.Row]:
+    """Return what the chat showed last before a row: a finished reply and, if work went on after it, the last comment.
+
+    A report that the host delivers into the chat is a user row. A message counts while any copy of it does, but only
+    its first copy surely has the time when it came and the mark of a note from the host.
+    """
+    newest = None
+    for row in db.execute(
         f"""
-        SELECT content FROM messages AS reply
-        WHERE session_id = ? AND id < ? AND role = 'assistant' AND COALESCE(display_kind, '') = ''
-          AND TRIM(content) NOT IN ({", ".join("?" * len(_SILENT_REPLIES))})
-          AND (active OR compacted OR EXISTS (
+        SELECT first.role, first.content, first.display_kind, first.timestamp, first.tool_calls IS NOT NULL AS is_comment
+        FROM messages AS said JOIN messages AS first ON first.id = COALESCE((
+            SELECT MIN(id) FROM messages WHERE session_id = said.session_id AND message_uid = said.message_uid), said.id)
+        WHERE said.session_id = ? AND said.id < ? AND COALESCE(first.display_kind, '') != 'hidden'
+          AND (first.role = 'assistant'
+              OR first.content LIKE '[Cron delivery: %' OR first.content LIKE '[Webhook delivery: %')
+          AND TRIM(first.content) NOT IN ({", ".join("?" * len(_SILENT_REPLIES))})
+          AND (said.active OR said.compacted OR EXISTS (
               SELECT 1 FROM messages AS copy
-              WHERE copy.session_id = reply.session_id AND copy.message_uid = reply.message_uid
+              WHERE copy.session_id = said.session_id AND copy.message_uid = said.message_uid
                 AND (copy.active OR copy.compacted)))
-        ORDER BY id DESC
+        ORDER BY said.id DESC
         """,
         (session_id, row_id, *_SILENT_REPLIES),
-    )
-    return next(filter(None, (clean("assistant", _plain_text(row["content"]).strip()) for row in rows)), "")
+    ):
+        newest = newest or row
+        if not row["is_comment"]:
+            return [row] if row is newest else [row, newest]
+    return [newest] if newest else []
+
+
+def _answered(
+    db: sqlite3.Connection, session_id: str, reply: sqlite3.Row, reply_to: Any, clean: Callable[[str, str], str]
+) -> str:
+    """Return what a short reply answers: the message that it points to, or else what the chat showed last.
+
+    Nothing if the context may not show all of it, or if the person had not seen it when they wrote. With an older
+    message in its place, a yes would count for that one.
+    """
+    reply_to = reply_to if isinstance(reply_to, dict) else {}
+    if reply_to.get("row_id"):
+        rows = db.execute(
+            "SELECT role, content, display_kind, timestamp FROM messages WHERE session_id = ? AND id = ?",
+            (session_id, reply_to["row_id"]),
+        ).fetchall()
+    else:
+        rows = _last_shown(db, session_id, reply["id"])
+    texts = [_plain_text(row["content"]).strip() for row in rows]
+    cleaned = [clean(row["role"], text) for row, text in zip(rows, texts)]
+    if (
+        not rows
+        or not all(cleaned)
+        or any(row["display_kind"] for row in rows)  # for example, the note about a failed turn
+        or any(row["timestamp"] > reply["timestamp"] for row in rows)  # the reply had waited while the agent worked
+    ):
+        return ""
+    whole, shown = _THEN.join(texts), _THEN.join(cleaned)
+    excerpt = str(reply_to.get("excerpt") or "")
+    if not excerpt:
+        return shown
+    # With a direct reply, Desktop stores one line that can lack the Markdown: the message, cut after its start if it
+    # is long, or the part that the person selected. A part is safe to show if the filter left all of the message.
+    letters, pointed = _letters(whole), _letters(excerpt)
+    is_whole = pointed == letters or excerpt.endswith("…") and letters.startswith(pointed)
+    if is_whole and rows[0]["role"] == "assistant":
+        return shown
+    return excerpt if pointed in letters and shown == whole else ""
 
 
 def read_user_messages(
@@ -243,10 +299,10 @@ def read_user_messages(
             seen.add((original["timestamp"], text))
             if len(text) > _SHORT_REPLY_CHARS:
                 answered = ""
-            elif not answered and isinstance(metadata.get("reply_to"), dict):
-                answered = clean("assistant", str(metadata["reply_to"].get("excerpt") or ""))
-            elif not answered:
-                answered = _reply_before(db, session_id, original["id"], clean)
+            elif answered:  # the platform put the whole message in front of the words
+                answered = clean("assistant", answered)
+            else:
+                answered = _answered(db, session_id, original, metadata.get("reply_to"), clean)
             messages.append(UserMessage(uid, original["timestamp"], text, answered, files))
         return messages
 

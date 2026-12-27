@@ -411,7 +411,10 @@ Summaries paraphrase, so a condition inside a request or an approval can get los
 With `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` above `0`, each compaction also puts the
 messages that people sent in the chat above the summaries: oldest first, word for
 word, without those that the fresh tail still shows. A short reply such as
-"Approved" comes with the end of the message it answers.
+"Approved" comes with the end of the message it answers, and with the newest comment
+if the agent was at work. It has no quote if LCM cannot tell what it answers or may
+not show it: an older message in that place could turn a "yes" into an approval of
+something else.
 
 - LCM reads the messages from the host's `state.db`, which records who wrote what.
   Background results, reminders and other text from the host are left out. So are
