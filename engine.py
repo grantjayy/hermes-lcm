@@ -7248,7 +7248,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
 
         try:
-            messages = read_user_messages(self._state_db_path(), self._session_id, clean)
+            messages = read_user_messages(
+                self._state_db_path(),
+                self._session_id,
+                clean,
+                quote_parts=not (self._config.sensitive_patterns_enabled or self._compiled_ignore_message_patterns),
+            )
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.warning("LCM could not read this chat's messages from the host: %s", exc)
             return None

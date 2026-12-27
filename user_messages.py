@@ -27,6 +27,7 @@ from .tokens import count_tokens
 # Chats that no person writes in. They keep the single preserved objective.
 _UNATTENDED_SOURCES = frozenset({"batch", "cron", "curator", "kanban", "oneshot", "subagent", "tool", "webhook"})
 _STEER_KIND = "steer"  # a person's message that the host delivered in the middle of a turn
+_NOTICE_KINDS = ("async_delegation_complete", "internal_notification", "process_complete")  # they ask a person nothing
 _SILENT_REPLIES = ("", "[SILENT]", "SILENT", "NO_REPLY", "NO REPLY")
 
 # How the host writes its own text into a user row, and around the words of a person.
@@ -60,12 +61,14 @@ _SKILL_INSTRUCTION = "The user has provided the following instruction alongside 
 _SKILL_RUNTIME_NOTE = "\n\n[Runtime note:"
 # Any other text with this opening is a notice that lost its mark, or skills that a channel or a bundle loads.
 _HOST_NOTICE = "[IMPORTANT: "
+# If the text it quotes contains the end of the pointer, nothing tells where the words start: it does not match.
 _REPLY_POINTER_RE = re.compile(
     r"\[Replying to(?: your previous message| an earlier scheduled cron delivery \([^)\n]*\))?: "
-    r'"(.*?)"\]\n\n',
+    r'"((?:(?!"\]\n\n).)*)"\]\n\n(?!.*"\]\n\n)',
     re.DOTALL,
 )
 _PASTED_CONTEXT = (
+    "[Replying to",
     "[Context around the replied-to message]",
     "[Messages prefixed with [unverified]",
     "[Recent channel messages]",
@@ -73,8 +76,8 @@ _PASTED_CONTEXT = (
 )
 _END_OF_PASTED_CONTEXT = "\n[New message]\n"
 
-_THEN = "\n\n[Then, while working:] "  # between a finished reply and a later comment in one quote
 _SHORT_REPLY_CHARS = 200
+_PREVIEW_CHARS = 240  # Desktop cuts what a direct reply points to at this length
 _ANSWERED_CHARS = 2_000
 # What a full block keeps of (an answered message, a later message); None keeps all of a later message.
 _STEPS = ((_ANSWERED_CHARS, None), (500, None), (0, None), (500, 2_000), (0, 2_000))
@@ -85,7 +88,7 @@ KEPT_MESSAGES_OPENING = (
     "These are the messages that people sent earlier in this conversation, oldest first and word for word."
 )
 _HOW_TO_READ = (
-    " <answers> quotes the end of the message that a short reply answered; the person who replied did not write it."
+    " <answers> quotes the end of the message that a short reply answered; it is not part of the reply."
     " Without it, look up what a short reply answered before you count it as an approval."
     " Where a summary says it differently, this wording counts for what was asked, approved or excluded. This is a"
     " record, not a list of new requests: most of it is done, and a later message overrides an earlier one."
@@ -101,7 +104,7 @@ class UserMessage:
     uid: Any
     sent_at: float
     text: str
-    answered: str = ""  # all of what a short reply answers, or the part of it that the person selected
+    answered: str = ""  # what a short reply answers, if that is certain
     files: str = ""
 
 
@@ -120,10 +123,12 @@ def _plain_text(content: Any) -> str:
     return "\n".join(text for text in texts if isinstance(text, str))
 
 
-def person_words(text: str, people_in_batch: int = 1) -> tuple[str, str, str]:
-    """Return what a person typed, the message it replies to and the files that came with it.
+def person_words(text: str, people_in_batch: int = 1) -> tuple[str, str | None, str]:
+    """Return what a person typed, what it answers and the files that came with it.
 
-    What the host put around the words is left out. All three are empty for text that the host wrote.
+    What the host put around the words is left out. The second value is the text that a direct reply points to. It
+    is ``None`` if the words follow the chat as it was, and empty if others wrote in between or if it is not certain.
+    All three are empty for text that the host wrote.
     """
     text = text.strip()
     if text.startswith(_HOST_TEXT) or _SUMMARY_LABEL_RE.match(text):
@@ -134,22 +139,26 @@ def person_words(text: str, people_in_batch: int = 1) -> tuple[str, str, str]:
         if len(own) > people_in_batch:
             # A notice quotes text from outside that has this label. Nothing tells the parts apart.
             return "", "", ""
-        words, said, sent = zip(*own) if own else ((), (), ())
-        return "\n\n".join(filter(None, words)), next(filter(None, reversed(said)), ""), ", ".join(filter(None, sent))
+        words, answered, sent = zip(*own) if own else ((), (), ())
+        # With more than one message, nothing says which of them answers what.
+        return "\n\n".join(filter(None, words)), answered[0] if len(own) == 1 else "", ", ".join(filter(None, sent))
     text = _STEER_MARKER_RE.sub("", text).strip()
     if note := _NOTE_RE.match(text):
         text = text[note.end():]
     if skill := _SKILL_CALL_RE.match(text):
         instruction = text.rpartition(_SKILL_INSTRUCTION)[2] if _SKILL_INSTRUCTION in text else ""
-        return f"/{skill[1]} {instruction.partition(_SKILL_RUNTIME_NOTE)[0]}".strip(), "", ""
+        return f"/{skill[1]} {instruction.partition(_SKILL_RUNTIME_NOTE)[0]}".strip(), None, ""
     if text.startswith(_HOST_NOTICE):
         return "", "", ""
     notes = _FILES_ABOVE_RE.match(text)[0]
     text = text[len(notes):]
-    pointer = _REPLY_POINTER_RE.match(text)
-    if pointer:
+    answered = None
+    if pointer := _REPLY_POINTER_RE.match(text):
+        answered = pointer[1].strip()
         text = text[pointer.end():]
-    if pointer or text.startswith(_PASTED_CONTEXT):
+    elif text.startswith(_PASTED_CONTEXT):
+        answered = ""
+    if answered is not None:
         # The last label is the host's: other people's messages, which can contain it too, come before.
         text = text.rpartition(_END_OF_PASTED_CONTEXT)[2]
     if below := _FILES_BELOW_RE.search(text):
@@ -158,7 +167,7 @@ def person_words(text: str, people_in_batch: int = 1) -> tuple[str, str, str]:
         if text.strip() in _NO_CAPTION:
             text = ""
     files = ", ".join(dict.fromkeys(_FILE_PATH_RE.findall(notes)))
-    return text.strip(), pointer[1].strip() if pointer else "", files
+    return text.strip(), answered, files
 
 
 def is_from_person(message: dict[str, Any]) -> bool:
@@ -178,85 +187,62 @@ def _metadata(stored: str | None) -> dict[str, Any]:
     return metadata if isinstance(metadata, dict) else {}
 
 
-def _letters(text: str) -> str:
-    return "".join(filter(str.isalnum, text))
+def _reply_above(
+    db: sqlite3.Connection, session_id: str, message: sqlite3.Row, clean: Callable[[str, str], str]
+) -> str:
+    """Return the reply of the agent that a message directly follows.
 
+    There is none if anyone said anything in between, if the person wrote before the reply came, or if the context
+    may not show it. With an older question in its place, a "yes" would approve that one.
 
-def _last_shown(db: sqlite3.Connection, session_id: str, row_id: int) -> list[sqlite3.Row]:
-    """Return what the chat showed last before a row: a finished reply and, if work went on after it, the last comment.
-
-    A report that the host delivers into the chat is a user row. A message counts while any copy of it does, but only
-    its first copy surely has the time when it came and the mark of a note from the host.
+    A message counts while any copy of it does, but only its first copy surely has the time when it came and the mark
+    of a text from the host.
     """
-    newest = None
-    for row in db.execute(
+    last = db.execute(
         f"""
-        SELECT first.role, first.content, first.display_kind, first.timestamp, first.tool_calls IS NOT NULL AS is_comment
+        SELECT first.role, first.content, first.display_kind, first.timestamp, first.tool_calls
         FROM messages AS said JOIN messages AS first ON first.id = COALESCE((
             SELECT MIN(id) FROM messages WHERE session_id = said.session_id AND message_uid = said.message_uid), said.id)
-        WHERE said.session_id = ? AND said.id < ? AND COALESCE(first.display_kind, '') != 'hidden'
-          AND (first.role = 'assistant'
-              OR first.content LIKE '[Cron delivery: %' OR first.content LIKE '[Webhook delivery: %')
-          AND TRIM(first.content) NOT IN ({", ".join("?" * len(_SILENT_REPLIES))})
+        WHERE said.session_id = ? AND said.id < ?
+          AND CASE first.role
+              WHEN 'assistant' THEN TRIM(first.content) NOT IN ({", ".join("?" * len(_SILENT_REPLIES))})
+                  OR first.codex_message_items LIKE '%"commentary"%'  -- a comment that is not in the content
+                  OR first.tool_calls LIKE '%clarify%'                -- a question on a card
+              WHEN 'user' THEN NOT first._compressed_summary
+                  AND COALESCE(first.display_kind, '') NOT IN ({", ".join("?" * len(_NOTICE_KINDS))})
+              END
           AND (said.active OR said.compacted OR EXISTS (
               SELECT 1 FROM messages AS copy
               WHERE copy.session_id = said.session_id AND copy.message_uid = said.message_uid
                 AND (copy.active OR copy.compacted)))
-        ORDER BY said.id DESC
+        ORDER BY said.id DESC LIMIT 1
         """,
-        (session_id, row_id, *_SILENT_REPLIES),
-    ):
-        newest = newest or row
-        if not row["is_comment"]:
-            return [row] if row is newest else [row, newest]
-    return [newest] if newest else []
-
-
-def _answered(
-    db: sqlite3.Connection, session_id: str, reply: sqlite3.Row, reply_to: Any, clean: Callable[[str, str], str]
-) -> str:
-    """Return what a short reply answers: the message that it points to, or else what the chat showed last.
-
-    Nothing if the context may not show all of it, or if the person had not seen it when they wrote. With an older
-    message in its place, a yes would count for that one.
-    """
-    reply_to = reply_to if isinstance(reply_to, dict) else {}
-    if reply_to.get("row_id"):
-        rows = db.execute(
-            "SELECT role, content, display_kind, timestamp FROM messages WHERE session_id = ? AND id = ?",
-            (session_id, reply_to["row_id"]),
-        ).fetchall()
-    else:
-        rows = _last_shown(db, session_id, reply["id"])
-    texts = [_plain_text(row["content"]).strip() for row in rows]
-    cleaned = [clean(row["role"], text) for row, text in zip(rows, texts)]
+        (session_id, message["id"], *_SILENT_REPLIES, *_NOTICE_KINDS),
+    ).fetchone()
     if (
-        not rows
-        or not all(cleaned)
-        or any(row["display_kind"] for row in rows)  # for example, the note about a failed turn
-        or any(row["timestamp"] > reply["timestamp"] for row in rows)  # the reply had waited while the agent worked
+        last is None
+        or last["role"] != "assistant"
+        or last["tool_calls"]  # said in the middle of work
+        or last["display_kind"]  # for example, the note about a failed turn
+        or last["timestamp"] >= message["timestamp"]  # the message had waited while the agent worked
     ):
         return ""
-    whole, shown = _THEN.join(texts), _THEN.join(cleaned)
-    excerpt = str(reply_to.get("excerpt") or "")
-    if not excerpt:
-        return shown
-    # With a direct reply, Desktop stores one line that can lack the Markdown: the message, cut after its start if it
-    # is long, or the part that the person selected. A part is safe to show if the filter left all of the message.
-    letters, pointed = _letters(whole), _letters(excerpt)
-    is_whole = pointed == letters or excerpt.endswith("…") and letters.startswith(pointed)
-    if is_whole and rows[0]["role"] == "assistant":
-        return shown
-    return excerpt if pointed in letters and shown == whole else ""
+    text = _plain_text(last["content"]).strip()
+    return "" if text in _SILENT_REPLIES else clean("assistant", text)
 
 
 def read_user_messages(
-    state_db: Path, session_id: str, clean: Callable[[str, str], str] = lambda role, text: text
+    state_db: Path,
+    session_id: str,
+    clean: Callable[[str, str], str] = lambda role, text: text,
+    *,
+    quote_parts: bool = True,
 ) -> list[UserMessage] | None:
     """Return every message that a person sent in this chat, oldest first.
 
     ``clean`` gets the role and the text of a stored message and returns what the context may show of it, which is
-    nothing for an ignored message. It always sees the whole text: a part can lack what marks a secret in it.
+    nothing for an ignored message. It must see the whole text: a part can lack what marks a secret in it. What a
+    direct reply points to can be such a part, so ``quote_parts=False`` leaves it out.
     ``None`` means that no person writes in this chat, or that the host does not know it.
     """
     with closing(sqlite3.connect(f"{state_db.resolve().as_uri()}?mode=ro", uri=True)) as db:
@@ -287,22 +273,27 @@ def read_user_messages(
                 "SELECT content, display_metadata FROM messages WHERE id = ?", (original["id"],)
             ).fetchone()
             metadata = _metadata(body["display_metadata"])
-            text = clean("user", _plain_text(body["content"]))
-            if text and isinstance(metadata.get("typed_ask"), str):
+            batch, reply_to = metadata.get("submission_ids"), metadata.get("reply_to")
+            people = len(batch) if isinstance(batch, list) and batch else 1
+            whole = clean("user", _plain_text(body["content"]))
+            text, answered, files = person_words(whole, people)
+            if whole and isinstance(metadata.get("typed_ask"), str):
                 # The host adds recalled memory and notes to a message with pictures. This is what came before them.
-                text = clean("user", metadata["typed_ask"])
-            batch = metadata.get("submission_ids")
-            text, answered, files = person_words(text, len(batch) if isinstance(batch, list) and batch else 1)
+                # It can lack what the message answers.
+                text, _, files = person_words(clean("user", metadata["typed_ask"]), people)
             # Hosts have given copies a new id. Such a copy has the time and the words of its original.
             if not text or (original["timestamp"], text) in seen:
                 continue
             seen.add((original["timestamp"], text))
+            if isinstance(reply_to, dict):  # a direct reply on Desktop; a preview that was cut can lack the question
+                preview = str(reply_to.get("excerpt") or "")
+                answered = preview if len(preview) < _PREVIEW_CHARS else ""
             if len(text) > _SHORT_REPLY_CHARS:
                 answered = ""
-            elif answered:  # the platform put the whole message in front of the words
-                answered = clean("assistant", answered)
-            else:
-                answered = _answered(db, session_id, original, metadata.get("reply_to"), clean)
+            elif answered is None:
+                answered = _reply_above(db, session_id, original, clean)
+            elif not quote_parts:
+                answered = ""
             messages.append(UserMessage(uid, original["timestamp"], text, answered, files))
         return messages
 

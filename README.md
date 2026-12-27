@@ -410,11 +410,14 @@ moved back to that assistant even when doing so exceeds a configured bound.
 Summaries paraphrase, so a condition inside a request or an approval can get lost.
 With `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` above `0`, each compaction also puts the
 messages that people sent in the chat above the summaries: oldest first, word for
-word, without those that the fresh tail still shows. A short reply such as
-"Approved" comes with the end of the message it answers, and with the newest comment
-if the agent was at work. It has no quote if LCM cannot tell what it answers or may
-not show it: an older message in that place could turn a "yes" into an approval of
-something else.
+word, without those that the fresh tail still shows.
+
+A short reply such as "Approved" comes with the end of what it answers: the agent's
+reply right above it, or what a direct reply points to. If that is not certain, there
+is no quote, because an older question in its place could turn a "yes" into an
+approval of something else. So a short reply has none if anyone said anything in
+between, if it had waited while the agent worked, after a failed turn, or if the app
+passes on only a cut preview of what it points to.
 
 - LCM reads the messages from the host's `state.db`, which records who wrote what.
   Background results, reminders and other text from the host are left out. So are
@@ -423,9 +426,11 @@ something else.
   A file that came with a message is named by its path, outside the words. If LCM
   cannot read the record, or no person writes in the chat (cron jobs, Kanban
   workers, subagents), it keeps only the newest request, as with `0`.
-- Ignore patterns and redaction get each message and each quoted answer in full,
-  before anything is cut from it.
-- Over the limit, quoted answers give way first, then the middle of long later
+- Ignore patterns and redaction get each message and each quoted reply in full,
+  before anything is cut from it. While one of them is on, a direct reply has no
+  quote: what it points to can be a part of a message, without the label that marks a
+  secret in it.
+- Over the limit, the quotes give way first, then the middle of long later
   messages, then the oldest messages after the first one. The first message stays.
   Each cut is marked, and `lcm_grep` finds the full text.
 - Text in a message that looks like a tag of the block or like the label of a summary

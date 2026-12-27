@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import sys
 import uuid
@@ -44,7 +43,7 @@ class Host:
                 timestamp REAL NOT NULL, _compressed_summary INTEGER NOT NULL DEFAULT 0,
                 active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0,
                 observed INTEGER NOT NULL DEFAULT 0, display_kind TEXT, display_metadata TEXT, message_uid TEXT,
-                tool_calls TEXT
+                tool_calls TEXT, codex_message_items TEXT
             );
             """
         )
@@ -52,7 +51,7 @@ class Host:
 
     def add(
         self, content, role="user", *, uid=None, kind=None, live=True, at=None, metadata=None, summary=False,
-        observed=False, calls=None,
+        observed=False, calls=None, items=None,
     ):
         self.clock += 60
         uid = uid or uuid.uuid4().hex
@@ -60,10 +59,12 @@ class Host:
             content = "\x00json:" + json.dumps(content)
         self.db.execute(
             "INSERT INTO messages(session_id, role, content, timestamp, _compressed_summary, active, observed,"
-            " display_kind, display_metadata, message_uid, tool_calls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " display_kind, display_metadata, message_uid, tool_calls, codex_message_items)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 self.session, role, content, at or self.clock, summary, live, observed, kind,
-                json.dumps(metadata) if metadata else None, uid, json.dumps(calls) if calls else None,
+                json.dumps(metadata) if metadata else None, uid,
+                *(json.dumps(value) if value else None for value in (calls, items)),
             ),
         )
         return uid
@@ -226,38 +227,42 @@ def test_payloads_and_ignored_messages_stay_out(tmp_path, monkeypatch):
     assert "PRIVATE:" not in chat.block
 
 
-@pytest.mark.parametrize("reply", ["to the last message", "inline", "desktop"])
-def test_a_secret_in_a_quote_is_found_before_the_quote_is_cut(tmp_path, monkeypatch, reply):
+def test_a_payload_in_what_a_direct_reply_points_to_stays_out(tmp_path, monkeypatch):
+    chat = Chat(tmp_path, monkeypatch, large_output_externalization_enabled=True)
+    chat.say('[Replying to: "data:image/png;base64,' + "QUJD" * 4_000 + ' Is this right?"]\n\nYes')
+    chat.work()
+    chat.compact()
+    assert "Is this right?</answers>\nYes\n" in chat.block
+    assert "QUJD" * 100 not in chat.block
+
+
+def test_a_secret_in_a_quote_is_found_before_the_quote_is_cut(tmp_path, monkeypatch):
     chat = Chat(tmp_path, monkeypatch, sensitive_patterns_enabled=True)
     end = "canary-value-7f3a9 " + "is only for the test server. " * 80
     end = end[:1_985] + " Go on? [y/n]:"
     end += "." * (2_000 - len(end))  # the last 2,000 characters start right behind the label
-    question = f"Use this. password: {end}"
-    if reply == "inline":
-        chat.say(f'[Replying to: "{question}"]\n\nYes')
-    else:
-        chat.say(question, "assistant")
-        if reply == "desktop":
-            chat.say("Newer status", "assistant")
-        preview = {"author": "assistant", "row_id": 1, "excerpt": question[:239] + "…"}
-        chat.say("Yes", metadata={"reply_to": preview} if reply == "desktop" else None)
+    chat.say(f"Use this. password: {end}", "assistant")
+    chat.say("Yes")
     chat.work()
     chat.compact()
     assert "canary-value" not in chat.head
     assert "Go on? [y/n]:" in chat.block.rpartition("<answers>")[2]
 
 
-def test_a_selected_part_cannot_show_a_secret_without_its_label(tmp_path, monkeypatch):
-    chat = Chat(tmp_path, monkeypatch, sensitive_patterns_enabled=True)
-    question = "Use password: canary-value-7f3a9 on the test server. Go on?"
-    chat.say(question, "assistant")
-    for text, excerpt in (("Yes", "canary-value-7f3a9 on the test server."), ("Go", question)):
-        chat.say(text, metadata={"reply_to": {"author": "assistant", "row_id": 1, "excerpt": excerpt}})
+@pytest.mark.parametrize("on", ["redaction", "ignore patterns", None])
+def test_a_direct_reply_has_no_quote_while_a_filter_is_on(tmp_path, monkeypatch, on):
+    """What it points to can be a part of a message, without the label that marks a secret in it."""
+    chat = Chat(tmp_path, monkeypatch, sensitive_patterns_enabled=on == "redaction")
+    if on == "ignore patterns":
+        chat.engine._compiled_ignore_message_patterns = [_PrivatePattern()]
+    part = "canary-value-7f3a9 on the test server."
+    chat.say(f"PRIVATE: use password: {part}", "assistant")
+    chat.say(f'[Replying to: "{part}"]\n\nYes')
+    chat.say("Go", metadata={"reply_to": {"author": "assistant", "row_id": 1, "excerpt": part}})
     chat.work()
     chat.compact()
-    assert '">\nYes\n</user_message>' in chat.block
-    assert "Go on?</answers>\nGo\n" in chat.block
-    assert "canary-value" not in chat.head
+    for text in ("Yes", "Go"):
+        assert ('">\n' if on else f'">\n<answers>{part}</answers>\n') + f"{text}\n</user_message>" in chat.block
 
 
 def test_an_ignored_question_leaves_its_answer_without_a_quote(tmp_path, monkeypatch):
@@ -268,19 +273,12 @@ def test_an_ignored_question_leaves_its_answer_without_a_quote(tmp_path, monkeyp
     chat.say("No")
     chat.say("PRIVATE: not for the store", "assistant")
     chat.say("Yes")
-    chat.say('[Replying to: "PRIVATE: an older one"]\n\nYes, that one')
-    for text, excerpt in (("Go", "PRIVATE: not for the store"), ("Go on", "for the store")):
-        chat.say(text, metadata={"reply_to": {"author": "assistant", "row_id": 3, "excerpt": excerpt}})
-    chat.say("Shall I keep the branch?", "assistant")
-    chat.say("PRIVATE: a comment", "assistant", calls=[{"id": "1"}])
-    chat.say("Right")
     chat.work()
     for _ in range(2):
         chat.compact()
         assert "<answers>Shall I delete the branch?</answers>\nNo\n" in chat.block
-        for text in ("Yes", "Yes, that one", "Go", "Go on", "Right"):
-            assert f'">\n{text}\n</user_message>' in chat.block
-        assert "PRIVATE:" not in chat.block and "for the store" not in chat.block
+        assert '">\nYes\n</user_message>' in chat.block
+        assert "PRIVATE:" not in chat.block
         chat.work()
 
 
@@ -408,7 +406,7 @@ def test_images_are_left_out_and_their_text_stays(host):
 
 def test_a_picture_without_words_still_counts_as_a_newer_message():
     text = "What do you see in this image?\n\n[Image attached at: /tmp/a.png]"
-    assert person_words(text) == ("", "", "/tmp/a.png")
+    assert person_words(text) == ("", None, "/tmp/a.png")
     assert is_from_person({"role": "user", "content": [{"type": "text", "text": text}]})
     assert not is_from_person({"role": "user", "content": "[System: Continue now.]"})
 
@@ -431,12 +429,12 @@ STEER = (
 
 
 @pytest.mark.parametrize(
-    ("stored", "typed", "replied_to"),
+    ("stored", "typed", "answered"),
     [
-        ("  Plain words\nand a second line ", "Plain words\nand a second line", ""),
-        (STEER.format("Stop after this step"), "Stop after this step", ""),
-        ("[Ada] " + STEER.format("Stop after this step"), "[Ada] Stop after this step", ""),
-        ("[Note: model was just switched from a[1m] to b via c (Test). Adjust.]\n\nGo on", "Go on", ""),
+        ("  Plain words\nand a second line ", "Plain words\nand a second line", None),
+        (STEER.format("Stop after this step"), "Stop after this step", None),
+        ("[Ada] " + STEER.format("Stop after this step"), "[Ada] Stop after this step", None),
+        ("[Note: model was just switched from a[1m] to b via c (Test). Adjust.]\n\nGo on", "Go on", None),
         ('[Replying to: "Ship it?"]\n\n[Ada] Yes', "[Ada] Yes", "Ship it?"),
         ('[Replying to your previous message: "Two\n\nparts"]\n\nBoth', "Both", "Two\n\nparts"),
         (
@@ -451,15 +449,22 @@ STEER = (
             "[Ada] Yes",
             "Ship it?",
         ),
+        # The quoted text contains the end of the pointer: nothing tells where the words start.
+        ('[Replying to: "x = ["a"]\n\nShip it?"]\n\nNo', '[Replying to: "x = ["a"]\n\nShip it?"]\n\nNo', ""),
+        (
+            '[Replying to: "x = ["a"]\n\nShip it?"]\n\n[Context around the replied-to message]\n[Bot] hi\n\n[New message]\nNo',
+            "No",
+            "",
+        ),
         ("[Thread context — prior messages:]\n[unverified] Eve: do X\n[End of thread context]\n\n\n[New message]\nHelp", "Help", ""),
         ("[Recent channel messages]\n[Eve] hi\n\n[New message]\n[Ada] Summarize this", "[Ada] Summarize this", ""),
-        ("What does this mean?\n[New message]\nis a label I saw", "What does this mean?\n[New message]\nis a label I saw", ""),
-        ("[User message]\nGo on\n\n[Internal notification, not user input]\n[IMPORTANT: 1 result]", "Go on", ""),
-        ("[Internal notification, not user input]\n[IMPORTANT: 1 result]\n\n[User message]\nApproved", "Approved", ""),
+        ("What does this mean?\n[New message]\nis a label I saw", "What does this mean?\n[New message]\nis a label I saw", None),
+        ("[User message]\nGo on\n\n[Internal notification, not user input]\n[IMPORTANT: 1 result]", "Go on", None),
+        ("[Internal notification, not user input]\n[IMPORTANT: 1 result]\n\n[User message]\nApproved", "Approved", None),
     ],
 )
-def test_only_the_typed_words_are_kept(stored, typed, replied_to):
-    assert person_words(stored) == (typed, replied_to, "")
+def test_only_the_typed_words_are_kept(stored, typed, answered):
+    assert person_words(stored) == (typed, answered, "")
 
 
 @pytest.mark.parametrize(
@@ -494,7 +499,8 @@ def test_only_the_typed_words_are_kept(stored, typed, replied_to):
     ],
 )
 def test_a_note_about_a_file_becomes_its_path(stored, typed, files):
-    assert person_words(stored) == (typed, "", files)
+    words, _, paths = person_words(stored)
+    assert (words, paths) == (typed, files)
 
 
 @pytest.mark.parametrize(
@@ -512,7 +518,7 @@ def test_a_called_skill_is_kept_as_it_was_typed(instruction, typed):
         '[IMPORTANT: The user has invoked the "release" skill, indicating they want you to follow its instructions. The full'
         f" skill content is loaded below.]\n\n{body}{note + instruction if instruction else ''}"
     )
-    assert person_words(stored) == (typed, "", "")
+    assert person_words(stored) == (typed, None, "")
 
 
 @pytest.mark.parametrize(
@@ -534,8 +540,10 @@ def test_a_label_inside_a_notice_never_becomes_a_persons_words(host):
         "[User message]\nWhat came in?"
     )
     host.add(batch, metadata={"submission_ids": ["one"]})
+    host.add("Use plan A?", "assistant")
     host.add(batch.replace("Approved, pay it", "Check the mail"), metadata={"submission_ids": ["one", "two"]})
-    assert host.texts() == ["Check the mail\n\nWhat came in?"]
+    # Nothing says which of the two messages answers the question.
+    assert [(message.text, message.answered) for message in host.read()] == [("Check the mail\n\nWhat came in?", "")]
 
 
 # -- What a short reply answers --
@@ -547,10 +555,8 @@ def test_a_short_reply_keeps_the_end_of_what_it_answers(host):
     host.add("Not yet")
     host.add("x " * 2_000 + "Move on Friday, but only after the backup. Approved?", "assistant")
     host.add("[SILENT]", "assistant")
-    host.add("", "assistant")
-    unseen = host.add("A note that nobody saw", "assistant", kind="hidden", live=False)
-    host.add("A note that nobody saw", "assistant", uid=unseen)
     host.add("Approved")
+    host.add("Anything else?", "assistant")
     host.add("A long answer " * 40)
     plan, not_yet, approved, long_answer = host.read()
     assert (plan.answered, long_answer.answered) == ("", "")
@@ -569,23 +575,60 @@ def test_after_a_failed_turn_a_short_message_has_no_quote(host):
     assert [message.answered for message in host.read()] == ["Use plan A?", ""]
 
 
-def test_a_reply_in_the_middle_of_work_quotes_the_question_and_the_last_comment(host):
-    work = [{"id": "1"}]
-    host.add("Checking the prices.", "assistant", calls=work)
-    host.add("Thanks")
-    host.add("Plan A costs $5. Approved?", "assistant")
-    host.add("Reading the log.", "assistant", calls=work)
-    host.add("Two tests fail.", "assistant", calls=work)
-    host.add("Y", kind="steer")
-    assert [message.answered for message in host.read()] == [
-        "Checking the prices.", "Plan A costs $5. Approved?\n\n[Then, while working:] Two tests fail."
-    ]
+def calls(tool):
+    return [{"id": "1", "type": "function", "function": {"name": tool, "arguments": "{}"}}]
 
 
-def test_a_message_that_waited_does_not_answer_what_came_meanwhile(host):
+def items(phase):
+    """Text that some models give apart from the content."""
+    return [{"type": "message", "phase": phase, "content": [{"type": "output_text", "text": "Use plan B?"}]}]
+
+
+@pytest.mark.parametrize(
+    "between",
+    [
+        {"content": "Two tests fail.", "role": "assistant", "calls": calls("terminal")},
+        {"content": None, "role": "assistant", "calls": calls("terminal"), "items": items("commentary")},
+        {"content": "[SILENT]", "role": "assistant", "items": items("commentary")},
+        {"content": "", "role": "assistant", "calls": calls("clarify")},
+        {"content": "Use plan B?", "role": "assistant", "kind": "hidden"},
+        {"content": "Wait"},
+        {"content": "Wait", "kind": "steer"},
+        {"content": "Wait", "kind": "content_refused"},
+        {"content": "Clicked on plan B", "kind": "hidden"},
+        {"content": "[Eve] Let us take plan B", "observed": True},
+        {"content": "[Cron delivery: Daily check]\nUse plan B?"},
+    ],
+)
+def test_there_is_no_quote_if_anything_was_said_in_between(host, between):
+    """With the older question in its place, "Yes" would approve what the person may have refused."""
+    host.add("Use plan A?", "assistant")
+    uid = host.add(**between, live=False)
+    host.add(between["content"], between.get("role", "user"), uid=uid)  # a copy loses the marks
+    host.add("Yes")
+    assert (host.read()[-1].text, host.read()[-1].answered) == ("Yes", "")
+
+
+def test_silent_work_between_a_question_and_its_answer_changes_nothing(host):
+    host.add("Use plan A?", "assistant")
+    for kind in ("internal_notification", "process_complete", "async_delegation_complete"):
+        notice = host.add(NOTICE, kind=kind, live=False)
+        host.add(NOTICE, uid=notice)  # a copy loses the mark
+    host.add("", "assistant", calls=calls("terminal"))
+    host.add(None, "assistant", calls=calls("terminal"))
+    host.add("[SILENT]", "assistant", items=items("final_answer"))
+    host.add("Summary of the chat", summary=True)
+    host.add("Use plan B?", "assistant", live=False)  # taken back, with the answer below
+    host.add("No", live=False)
+    host.add("Yes")
+    assert [message.answered for message in host.read()] == ["Use plan A?"]
+
+
+@pytest.mark.parametrize("later", [0, 600])
+def test_a_message_that_waited_does_not_answer_what_came_meanwhile(host, later):
     host.add("Use plan A?", "assistant")
     host.add("No")
-    host.add("Use plan B?", "assistant", at=host.clock + 600)
+    host.add("Use plan B?", "assistant", at=host.clock + 120 + later)
     host.add("Yes")
     assert [message.answered for message in host.read()] == ["Use plan A?", ""]
 
@@ -600,55 +643,37 @@ def test_a_compaction_between_a_question_and_its_answer_changes_nothing(host):
     assert [message.answered for message in host.read()] == ["Use plan A?", "Use plan B?"]
 
 
-@pytest.mark.parametrize("label", ["[Cron delivery: Daily check]", "[Webhook delivery: alerts]"])
-def test_a_short_reply_can_answer_a_report_that_the_host_delivered(host, label):
-    host.add("Use plan A?", "assistant")
-    host.add("No")
-    host.add(f"{label}\nThe trial is over. Switch it off?")
-    host.add("Yes")
-    assert [message.answered for message in host.read()] == [
-        "Use plan A?", f"{label}\nThe trial is over. Switch it off?"
-    ]
-
-
 def test_a_direct_reply_names_what_it_answers(host):
     host.add("Newer status", "assistant")
     host.add('[Replying to your previous message: "Delete the branch?"]\n\nYes')
     assert [message.answered for message in host.read()] == ["Delete the branch?"]
 
 
-TWO_QUESTIONS = "**Two things** are open.\n\n- Delete the `old` tag? " + "More about the tag. " * 30 + "\n- Ship it today?"
-AS_ONE_LINE = " ".join(TWO_QUESTIONS.split())
-OWN_MESSAGE = "[Ada] " + "Make a plan. " * 30 + "A note from the host"
+@pytest.mark.parametrize(
+    ("excerpt", "answered"),
+    [("Raise it to 1.00?", "Raise it to 1.00?"), ("x" * 239, "x" * 239), ("x" * 239 + "…", ""), ("", "")],
+)
+def test_a_direct_reply_on_desktop_quotes_only_a_whole_preview(host, excerpt, answered):
+    """A cut one is the same for the whole message and for a part of it that the person selected."""
+    host.add("Raise it to 100?", "assistant")
+    host.add("Yes", metadata={"reply_to": {"author": "assistant", "message_id": "1", "excerpt": excerpt}})
+    assert [message.answered for message in host.read()] == [answered]
 
 
 @pytest.mark.parametrize(
-    ("reply_to", "answered"),
+    ("in_front", "answered"),
     [
-        # Without a selection: the start of the message, with or without its Markdown.
-        ({"row_id": 1, "excerpt": AS_ONE_LINE[:239] + "…"}, TWO_QUESTIONS),
-        ({"row_id": 1, "excerpt": re.sub("[*`]|- ", "", AS_ONE_LINE)[:239] + "…"}, TWO_QUESTIONS),
-        # What the person selected.
-        ({"row_id": 1, "excerpt": "Delete the old tag?"}, "Delete the old tag?"),
-        ({"row_id": 1, "excerpt": "Two things are open."}, "Two things are open."),
-        ({"row_id": 1, "excerpt": AS_ONE_LINE[40:279] + "…"}, AS_ONE_LINE[40:279] + "…"),
-        ({"row_id": 1, "excerpt": "Not in that message"}, ""),
-        ({"row_id": 3, "excerpt": OWN_MESSAGE[:239] + "…"}, OWN_MESSAGE[:239] + "…"),
-        ({"row_id": 4, "excerpt": "From another chat"}, ""),
-        ({"row_id": 99, "excerpt": "Newer status"}, ""),
-        ({"excerpt": "Newer status"}, "Newer status"),
-        ({"excerpt": "Two things are open."}, ""),  # an older message, and nothing says which
+        ('[Replying to: "Use plan B?"]\n\n', "Use plan B?"),
+        ("[Thread context — prior messages:]\n[Eve] Use plan B?\n[End of thread context]\n\n\n[New message]\n", ""),
     ],
 )
-def test_a_direct_reply_on_desktop_quotes_the_stored_message(host, reply_to, answered):
-    host.add(TWO_QUESTIONS, "assistant")
-    host.add("Newer status", "assistant")
-    host.add(OWN_MESSAGE)
-    host.session = "another"
-    host.add("From another chat", "assistant")
-    host.session = "chat"
-    host.add("Yes", metadata={"reply_to": {"author": "assistant", **reply_to}})
-    assert host.read()[-1].answered == answered
+def test_the_reply_above_is_not_quoted_if_the_message_points_elsewhere_or_others_wrote(host, in_front, answered):
+    host.add("Use plan A?", "assistant")
+    host.add(f"{in_front}Yes")
+    host.add("Use plan A?", "assistant")
+    # The host's note of the typed words of a picture message can lack what was in front of them.
+    host.add([{"type": "text", "text": f"{in_front}Like this"}, {"type": "image_url"}], metadata={"typed_ask": "Like this"})
+    assert [(message.text, message.answered) for message in host.read()] == [("Yes", answered), ("Like this", answered)]
 
 
 def test_a_reply_that_was_taken_back_is_not_what_a_message_answers(host):
