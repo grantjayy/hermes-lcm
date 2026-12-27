@@ -2834,6 +2834,7 @@ def _fts_needs_rebuild(
     result = check_external_content_fts_integrity(conn, spec)
     if result["status"] == "pass":
         _record_integrity_checked(conn, spec, now=now)
+        _clear_integrity_failed(conn, spec)
     return result["status"] == "fail"
 
 
@@ -3031,8 +3032,9 @@ def repair_external_content_fts(
             # A trigger can disappear after the initial complete-state check.
             # Return on the healthy fast path only while it is still complete;
             # any observed trigger repair must pass through write ownership below.
+            # This does not prove a healthy index: the deep check may still run in
+            # the background, or not be due. So the flag of a failed check stays.
             if not _fts_missing_triggers(conn, spec):
-                _clear_integrity_failed(conn, spec)
                 conn.commit()
                 return {
                     "rebuilt": False,
