@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 300.0
 
+# A compaction that leaves less than this share of the threshold free is followed by the next
+# one within a few calls. Same share as the refill breaker of the built-in Hermes compressor.
+_MIN_COMPACTION_ROOM_FRACTION = 0.10
+
 
 def compress_boundary_fingerprint(messages: List[Dict[str, Any]]) -> Optional[str]:
     """Digest of a whole message list, used to recognise compress()'s exact input."""
@@ -475,9 +479,11 @@ class CompactionMixin:
                 self._last_compaction_left_room and result != messages
             )
             return result
-        except BaseException:
+        except BaseException as exc:
             self._last_compression_status = "error"
             self._last_compression_noop_reason = ""
+            if not isinstance(exc, Exception):  # a stop. After an error, the next try uses the answers.
+                self._stop_sweep_calls()
             raise
 
     def _remember_compress_boundary(
@@ -674,6 +680,11 @@ class CompactionMixin:
             max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
 
         explicit_focus_topic = focus_topic is not None
+        # An explicit focus asks for summaries that nobody could write early.
+        prepares_ahead = threshold_full_sweep_active and not explicit_focus_topic and self._prepares_ahead()
+        prompt_tokens_before = estimated_active_tokens
+        self._early_leaves_used = 0
+        self._sweep_calls = set()
 
         noop_reason = "no eligible raw backlog outside fresh tail"
         sweep_stop_reason = ""
@@ -859,8 +870,25 @@ class CompactionMixin:
             ):
                 sweep_stop_reason = "existing_summaries_reused"
                 break
+            if (
+                prepares_ahead
+                and leaf_compacted_this_turn
+                and self._rest_can_stay_raw(
+                    candidate_raw, before=messages, after=working_messages, prompt_tokens=prompt_tokens_before
+                )
+            ):
+                sweep_raw_drained = True
+                sweep_stop_reason = "short_rest_kept"
+                break
+            if prepares_ahead and leaf_passes == 0:
+                # What another compaction has published is used up by now. The rest has to be written.
+                try:
+                    self._start_early_leaves(working_messages, sweeping=True)
+                except Exception:
+                    logger.warning("LCM could not start the summaries of this sweep together", exc_info=True)
             if threshold_full_sweep_active:
-                to_compact = self._select_oldest_leaf_chunk(candidate_raw, sweep_chunk_tokens)
+                to_compact = self._early_chunk(candidate_raw) if prepares_ahead else []
+                to_compact = to_compact or self._select_oldest_leaf_chunk(candidate_raw, sweep_chunk_tokens)
             elif self._config.dynamic_leaf_chunk_enabled:
                 working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
                 if raw_tokens_outside_tail < working_leaf_chunk_tokens and not force_overflow:
@@ -918,6 +946,8 @@ class CompactionMixin:
                     summary_kwargs: dict[str, Any] = {"focus_topic": focus_topic}
                     if threshold_full_sweep_active:
                         summary_kwargs["deadline"] = sweep_deadline
+                    if prepares_ahead:
+                        summary_kwargs["prepared"] = True
                     (
                         compacted_chunk,
                         source_tokens,
@@ -1133,13 +1163,23 @@ class CompactionMixin:
         # condenses after the eligible raw prefix has been drained, and shares
         # the same total pass/deadline budget as its leaf work.
         condensation_passes = 0
+        condenses_later = False
+        if prepares_ahead:
+            condensation_passes, condenses_later = self._end_early_sweep(sweep_target_tokens, focus_topic)
+            logger.info(
+                "LCM used %d early summaries for %d leaf passes and stored %d early condensations (%s)",
+                self._early_leaves_used,
+                leaf_passes,
+                condensation_passes,
+                sweep_stop_reason or "raw_prefix_drained",
+            )
         if threshold_full_sweep_active:
-            if sweep_raw_drained:
+            if sweep_raw_drained and not condenses_later:
                 remaining_passes = max(
                     0,
-                    _THRESHOLD_FULL_SWEEP_MAX_PASSES - leaf_passes,
+                    _THRESHOLD_FULL_SWEEP_MAX_PASSES - leaf_passes - condensation_passes,
                 )
-                condensation_passes, sweep_stop_reason = (
+                passes, sweep_stop_reason = (
                     self._run_threshold_sweep_condensation(
                         target_tokens=sweep_target_tokens,
                         pass_budget=remaining_passes,
@@ -1147,6 +1187,7 @@ class CompactionMixin:
                         focus_topic=focus_topic,
                     )
                 )
+                condensation_passes += passes
         else:
             self._maybe_condense(
                 focus_topic=focus_topic,
