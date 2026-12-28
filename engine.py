@@ -934,8 +934,6 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         self._compiled_ignore_message_patterns = compile_message_patterns(
             self._config.ignore_message_patterns
         )
-        if self._config.ignore_message_patterns:
-            self._note_message_patterns()
         self._ignored_message_count: int = 0
         # Raw messages permanently dropped because they matched
         # ignore_message_patterns. These are NOT persisted anywhere, so an
