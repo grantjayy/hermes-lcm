@@ -1174,7 +1174,9 @@ class CompactionMixin:
         condensation_passes = 0
         condenses_later = False
         if prepares_ahead:
-            condensation_passes, condenses_later = self._end_early_sweep(sweep_target_tokens, focus_topic)
+            condensation_passes, condenses_later = self._end_early_sweep(
+                sweep_target_tokens, focus_topic, drained=sweep_raw_drained
+            )
             logger.info(
                 "LCM used %d early summaries for %d leaf passes and stored %d early condensations (%s)",
                 self._early_leaves_used,

@@ -598,7 +598,7 @@ What the main knobs do:
   profile's `config.yaml`, also while the host runs) writes the summaries of the next
   full sweep from 90% of the threshold on, while the chat still works. Turn it on if
   people wait for minutes at each compaction. It takes more summary calls, up to
-  four at the same time. The README explains what moves and what stays.
+  four at the same time. The README explains what else differs.
 - A compaction first reuses the leaf summaries that another compaction of the same
   session already published for its oldest messages, and logs
   `LCM compaction reused`. It writes new summaries only for the rest. If the

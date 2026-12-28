@@ -14,11 +14,12 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+import hermes_lcm.compaction as compaction_module
 import hermes_lcm.engine as engine_module
 import hermes_lcm.prepare_ahead as prepare_ahead
 import hermes_lcm.tokens as tokens_module
 from hermes_lcm import message_patterns, tools as lcm_tools
-from hermes_lcm.config import LCMConfig
+from hermes_lcm.config import LCMConfig, live_switch
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.prepare_ahead import PreparedSummaries
 from hermes_lcm.tokens import count_messages_tokens
@@ -959,10 +960,31 @@ def test_where_early_summaries_stay_off(new_engine, model, settings, source):
     assert_nothing_lost(engine, messages, result)
 
 
+def test_a_sweep_that_was_cut_short_leaves_its_summaries_to_the_next(new_engine, model, monkeypatch):
+    engine = new_engine()
+    messages = running(6)
+    model.held["ask-4"] = threading.Event()
+    before_request(engine, messages)
+    model.wait_for(3)
+
+    with monkeypatch.context() as short:
+        short.setattr(compaction_module, "_THRESHOLD_FULL_SWEEP_MAX_PASSES", 1)
+        chat = compress(engine, messages)
+    assert [found[0] for found in covered(engine)] == ["ask-0"]
+
+    model.held["ask-4"].set()  # this call has gone on
+    finish(engine)
+    result = compress(engine, chat)
+    assert [found[0] for found in covered(engine)][:3] == ["ask-0", "ask-2", "ask-4"]
+    for first in ("ask-0", "ask-2", "ask-4"):
+        assert sum(request["names"][:1] == [first] for request in model.requests) == 1
+    assert_nothing_lost(engine, messages, result)
+
+
 def test_a_chat_with_ignored_messages_gets_none(new_engine, model):
     """Only a compaction knows how to leave such messages out of a request."""
-    engine = new_engine()
-    engine._compiled_ignore_message_patterns = [re.compile("^secret")]
+    # LCM needs the package regex to use a pattern. One that it cannot use counts, too.
+    engine = new_engine(ignore_message_patterns=["^secret"])
     messages = history(9)
     before_request(engine, messages, share=0.99)
     compress(engine, messages)
@@ -999,6 +1021,69 @@ def test_what_was_ignored_once_stays_out_of_every_request(new_engine, model, mon
 
     assert len(leaves(engine)) > 6
     assert not [request for request in model.requests if "note-1" in request["names"]]
+
+
+FILES = {"large_output_externalization_enabled": True, "large_output_externalization_threshold_chars": 1_000}
+STUBS = {"large_output_active_replay_stubbing_enabled": True, "large_output_active_replay_stub_threshold_tokens": 100}
+LONG = "note-7 " + "word " * 300
+
+
+@pytest.mark.parametrize(("settings", "replaced"), [
+    ({}, [{"role": "assistant", "content": "note-7 " + "again and again. " * 4_000}]),  # taken for broken output
+    (FILES, [{"role": "assistant", "content": LONG}]),
+    (FILES, [{"role": "user", "content": LONG}]),
+    ({**FILES, **STUBS}, [work(70)[0], {"role": "tool", "tool_call_id": "call-70", "content": LONG}]),
+], ids=["broken answer", "long answer", "long question", "long result"])
+def test_a_text_that_moves_into_a_file_is_not_sent_early(new_engine, model, settings, replaced):
+    """LCM moves it when it stores the message, and a summary gets a reference. The hook stores nothing."""
+    engine = new_engine(**settings)
+    messages = history(4) + replaced + history(5, start=4)
+    before_request(engine, messages, share=0.99)
+    finish(engine)
+    # Where the chunks after it end depends on the size of the reference.
+    assert sorted(found[0] for found in model.asked(early=True)) == ["ask-0", "ask-2"]
+
+    compress(engine, messages)
+    assert engine._early_leaves_used >= 2
+    assert not [request for request in model.requests if "note-7" in request["text"]]
+    assert [request for request in model.requests if "[Externalized" in request["text"]]
+    everything = engine._store.get_session_messages_after(SESSION, after_store_id=0, limit=1000)
+    in_leaves = [store_id for node in leaves(engine) for store_id in node.source_ids]
+    assert in_leaves == [row["store_id"] for row in everything][:len(in_leaves)]
+
+
+def test_a_focus_that_moves_into_a_file_is_not_sent_early(new_engine, model):
+    engine = new_engine(**FILES)
+    messages = history(8) + [{"role": "user", "content": LONG}, *work(8)]
+    before_request(engine, messages, share=0.99)
+    assert not model.requests
+
+    compress(engine, messages)
+    assert model.requests and not [request for request in model.requests if "note-7" in request["focus_topic"]]
+
+    # Three newer questions make up the focus.
+    model.requests.clear()
+    engine = new_engine(session="later", **FILES)
+    before_request(engine, history(8) + [{"role": "user", "content": LONG}] + history(3, start=8))
+    finish(engine)
+    assert model.asked(early=True)
+
+
+def test_attendance_belongs_to_a_session_of_one_profile(new_engine, model, tmp_path):
+    """The host can bind an engine to another profile, and both can have a session of the same name."""
+    engine = new_engine()
+    before_request(engine, history(8))
+    model.wait_for(3)
+
+    other = tmp_path / "other"
+    other.mkdir()
+    with contextlib.closing(sqlite3.connect(other / "state.db")) as db, db:
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT)")
+        db.execute("INSERT INTO sessions VALUES (?, 'kanban')", (SESSION,))
+    engine.on_session_start(SESSION, platform="desktop", context_length=200_000, hermes_home=str(other))
+    engine.threshold_tokens = THRESHOLD
+    before_request(engine, history(8, start=20))
+    assert len(model.requests) == 3
 
 
 def test_a_session_that_the_host_does_not_know_gets_none(new_engine, model, tmp_path):
@@ -1044,6 +1129,23 @@ def test_the_switch_works_while_the_host_runs(tmp_path, monkeypatch):
         assert shown() is False
     finally:
         engine.shutdown()
+
+
+def test_a_profile_without_a_file_does_not_take_over_the_switch(tmp_path, monkeypatch):
+    """One gateway serves several profiles, and all of them get the configuration of the first."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "config.yaml").write_text("lcm:\n  prepare_ahead_enabled: true\n")
+    monkeypatch.setenv("HERMES_HOME", str(first))
+    monkeypatch.delenv("LCM_PREPARE_AHEAD_ENABLED", raising=False)
+    config = LCMConfig.from_env()
+
+    assert config.prepare_ahead_enabled is True
+    assert live_switch("prepare_ahead_enabled", config, str(first)) is True
+    assert live_switch("prepare_ahead_enabled", config, str(second)) is False
+    monkeypatch.setenv("LCM_PREPARE_AHEAD_ENABLED", "true")
+    assert live_switch("prepare_ahead_enabled", config, str(second)) is True
 
 
 def test_a_problem_in_the_hook_does_not_reach_the_host(new_engine, model, monkeypatch, caplog):

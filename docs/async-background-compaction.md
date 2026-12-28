@@ -2,7 +2,7 @@
 
 Design spike for preparing old stable chunks off the turn-critical path while keeping current LCM behavior unchanged unless explicitly enabled.
 
-`LCM_PREPARE_AHEAD_ENABLED` already takes the smallest step in this direction. It moves only the model calls and keeps their answers in memory, so it needs no pending rows and no promotion. What it does not have is the durability described here: a restart costs the head start.
+`LCM_PREPARE_AHEAD_ENABLED` already takes a small step in this direction. It asks for the summaries early and keeps the answers in memory, so it has no pending rows and no promotion. It also lacks the durability described here: a restart loses the answers.
 
 Refs:
 

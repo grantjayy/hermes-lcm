@@ -228,7 +228,8 @@ def live_switch(name: str, config: "LCMConfig", hermes_home: str = "") -> bool:
 
     The other settings are read once, when the plugin loads. A switch that is read here also works
     while the host runs. The environment variable still wins, and a configuration that was not
-    loaded from the environment and the files keeps its value.
+    loaded from the environment and the files keeps its value. Without a file the switch is off:
+    the value that was loaded can come from the file of another profile.
     """
     loaded = bool(getattr(config, name))
     if not config.config_sources or f"LCM_{name.upper()}" in os.environ:
@@ -237,7 +238,7 @@ def live_switch(name: str, config: "LCMConfig", hermes_home: str = "") -> bool:
     try:
         stat = cfg_path.stat()
     except OSError:
-        return loaded
+        return False
     return _lcm_section(cfg_path, (stat.st_mtime_ns, stat.st_size, stat.st_ino)).get(name) is True
 
 

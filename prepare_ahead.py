@@ -1,11 +1,11 @@
 """Write the summaries of the next threshold sweep while the chat still works.
 
-What a summary says depends only on what the model is asked. The slow call can therefore run as
-soon as its messages can no longer change, long before the chat reaches the threshold. This module
-runs such calls and keeps the answers in memory, each under a key made from the complete request.
-It writes nothing to the database and changes no message: ``compress()`` still picks the chunks,
-stores the nodes and moves the frontier, in its own order. A request that differs in any way finds
-no answer here, and ``compress()`` asks the model itself, as it does without this module.
+A full chunk of old messages normally stays as it is until the compaction, so its summary can be
+asked for before the chat reaches the threshold. This module makes such calls and keeps the answers
+in memory, each under a hash of the complete request. The hook stores no message and no summary, and
+it changes no request of the chat. ``compress()`` still stores the nodes and moves the frontier, in
+order. It takes an answer only for exactly the same request, and what is missing is written during
+the compaction.
 """
 
 from __future__ import annotations
@@ -28,7 +28,9 @@ from .compaction import _MIN_COMPACTION_ROOM_FRACTION, _THRESHOLD_FULL_SWEEP_MAX
 from .config import live_switch
 from .dag import SummaryNode
 from .escalation import _normalized_focus_topic
-from .tokens import count_messages_tokens
+from .ingest_protection import _externalization_kind_for_message, assistant_output_quarantine_reason
+from .message_content import normalize_content_value
+from .tokens import count_messages_tokens, count_tokens
 from .user_messages import _UNATTENDED_SOURCES
 
 logger = logging.getLogger(__name__)
@@ -315,7 +317,7 @@ class PrepareAheadMixin:
 
         What a pattern has ignored stays out after the pattern is gone, and so do the replies to it.
         """
-        if self._compiled_ignore_message_patterns:
+        if self._config.ignore_message_patterns:
             return True
         keys = [*self._ignored_placeholder_metadata_keys(), *self._ignored_dependent_reply_metadata_keys()]
         try:
@@ -326,8 +328,9 @@ class PrepareAheadMixin:
 
     def _is_attended_chat(self) -> bool:
         """Whether a person waits in this session. An unattended run loses nothing by waiting itself."""
-        session_id, attended = self._attended_chat
-        if session_id != self._session_id:
+        chat = (self._hermes_home, self._session_id)
+        known, attended = self._attended_chat
+        if known != chat:
             try:
                 source = _session_source(self._state_db_path(), self._session_id)
             except Exception:
@@ -336,7 +339,7 @@ class PrepareAheadMixin:
             if source is None:
                 return False
             attended = source not in _NOBODY_WAITS
-            self._attended_chat = (self._session_id, attended)
+            self._attended_chat = (chat, attended)
         return attended
 
     def _early_chat(self) -> str:
@@ -358,6 +361,36 @@ class PrepareAheadMixin:
             return []
         return chunk
 
+    def _is_replaced_when_stored(self, message: Dict[str, Any]) -> bool:
+        """Whether compress() may see a reference instead of this text.
+
+        LCM moves some large texts into a file when it stores them, and a summary then gets the
+        reference. The hook stores nothing, so it does not have the reference.
+        """
+        config, role = self._config, message.get("role")
+        if role != "assistant" and not config.large_output_externalization_enabled:
+            return False
+        text = normalize_content_value(message.get("content")) or ""
+        if role == "assistant" and assistant_output_quarantine_reason(text):
+            return True
+        if not config.large_output_externalization_enabled:
+            return False
+        if role == "tool":  # without the stubbing, the text of a summary holds the same reference early and late
+            return (
+                config.large_output_active_replay_stubbing_enabled
+                and count_tokens(text) > config.large_output_active_replay_stub_threshold_tokens
+            )
+        return (
+            len(text) > config.large_output_externalization_threshold_chars
+            and _externalization_kind_for_message(message) == "raw_payload"
+        )
+
+    def _focus_can_change(self, messages: List[Dict[str, Any]]) -> bool:
+        """Whether the focus of the summaries quotes a message that compress() may see differently."""
+        asked = [message for message in messages if message.get("role") == "user"]
+        stay = [message for message in asked if not self._is_replaced_when_stored(message)]
+        return len(stay) < len(asked) and self._derive_auto_focus_topic(stay) != self._derive_auto_focus_topic(asked)
+
     def _start_early_leaves(self, messages: List[Dict[str, Any]], *, sweeping: bool = False) -> None:
         """Ask for the summary of each chunk that the next sweep will select.
 
@@ -367,6 +400,8 @@ class PrepareAheadMixin:
         prepared, plan, chat = self._storage.prepared, self._early_plan(), self._early_chat()
         limit = self._working_leaf_chunk_tokens(sys.maxsize)
         start, end = self._leading_anchor_count(messages), self._fresh_tail_start(messages)
+        if not sweeping and self._focus_can_change(messages):
+            end = start
         keys: list[str] = []
         while start < end and len(keys) < _THRESHOLD_FULL_SWEEP_MAX_PASSES:
             if self._is_replayed_context_scaffold_message(messages[start]):
@@ -389,6 +424,8 @@ class PrepareAheadMixin:
                 if not close or rest_tokens < _MIN_CLOSED_REST_TOKENS:
                     break
                 plan.rest_closed = True
+            if not sweeping and any(map(self._is_replaced_when_stored, chunk)):
+                break  # with the reference, this chunk and those after it are cut elsewhere
             identity = self._message_replay_identity(chunk[0])
             size = plan.chunks.get(identity) if known else None
             if size is None:  # also when a compaction in the background has just emptied the plan
@@ -441,18 +478,22 @@ class PrepareAheadMixin:
         left = (count_messages_tokens(after) + self._summary_frontier_tokens()) / max(1, count_messages_tokens(before))
         return prompt_tokens * left <= self.threshold_tokens * (1 - _MIN_COMPACTION_ROOM_FRACTION)
 
-    def _end_early_sweep(self, target_tokens: int, focus_topic: Optional[str]) -> tuple[int, bool]:
+    def _end_early_sweep(self, target_tokens: int, focus_topic: Optional[str], *, drained: bool) -> tuple[int, bool]:
         """Store the condensations that are ready and start the next ones.
+
+        A sweep that has not ``drained`` the backlog ran into a limit or an error. The next one then
+        still needs the leaf calls.
 
         Returns how many were stored, and whether the rest of the condensation can wait for the next sweep.
         """
         prepared, plan, chat = self._storage.prepared, self._early_plan(), self._early_chat()
-        plan.chunks, plan.rest_closed = {}, False
         stored = self._store_early_condensations()
         later = self._summary_frontier_tokens() < _CONDENSE_NOW_AT_TARGETS * target_tokens
         if later:
             self._start_early_condensations(target_tokens, focus_topic)
-        prepared.cancel(chat, keep={key for *_, key in plan.condensations})
+        if drained:
+            plan.chunks, plan.rest_closed = {}, False
+            prepared.cancel(chat, keep={key for *_, key in plan.condensations})
         return stored, later
 
     def _store_early_condensations(self) -> int:

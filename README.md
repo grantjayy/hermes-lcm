@@ -577,37 +577,42 @@ one profile. The environment variable wins when both are set.
 A compaction spends nearly all of its time waiting for the summary model. With
 `LCM_PREPARE_AHEAD_ENABLED=true` or `lcm.prepare_ahead_enabled: true` in
 `config.yaml`, LCM asks for these summaries while the chat still works. This needs
-the threshold full sweep, because the sweep cuts old history into chunks that no
-later message can change. For the same reason `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=true`
-suits it, because it makes these chunks larger.
+the threshold full sweep. `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=true` suits it, because
+larger chunks need fewer summaries.
 
 - From 90% of the threshold, LCM starts one summary for each full chunk, up to four
   at the same time. At 97% it also starts one for the unfinished chunk at the end.
-- Each answer waits in memory for exactly the same request: the same text, model,
-  effort, length, instructions and focus. The compaction asks the model itself if
-  anything differs or an early call has failed. If an answer is still being written,
-  the compaction waits for the rest of it. A model that LCM inherits from Hermes and
-  that you change in between applies from the next early call on.
-- Only the model calls move. The compaction picks the chunks, stores the summaries
-  and assembles the context at the same point and in the same order as before. Until
-  then no request changes, so the provider's prompt cache stays valid, and LCM stores
-  no summary. A crash, a restart or `/stop` leaves nothing half done.
-- A short rest whose summary is not ready stays in the chat word for word until the
-  next compaction. It is at most 6.5% of the threshold. It is written after all if the
-  chat would be nearly full again, or if it starts with a user message, because Hermes
-  can join that message onto the summaries. Summaries of summaries are written after a
-  compaction and stored by the next one.
-- `/stop` during a compaction also ends the calls that it waits for.
+- An answer waits in memory and is used only for exactly the same request: the same
+  text, model, effort, length, instructions and focus. If anything differs, or an early
+  call has failed, the summary is written during the compaction. If the answer is still
+  being written, the compaction waits for the rest of it.
+- Until the compaction, the requests of the chat stay as they are, and LCM stores no
+  summary. A crash or a restart loses the early answers, and the compaction asks again.
+- The compaction still stores the summaries in order and assembles the context. What
+  differs:
+  - It cuts the history where the early requests have cut it.
+  - A short rest without an early summary can stay in the chat word for word until the
+    next compaction. It is at most 6.5% of the threshold and starts with a message of
+    the assistant, because Hermes can join a user message onto the summaries before it.
+    It is written after all if the chat would be nearly full again.
+  - Summaries of summaries are written after a compaction and stored by the next one,
+    on top of its 12 passes, unless the summaries have grown to three times their target.
+- `/stop` during a compaction also cancels the calls that it waits for.
 - It is for chats in which a person waits. Cron jobs, Kanban workers, subagents and
   messages from other agents write their summaries when they need them.
-- An early request never holds a message that the compaction would leave out. So there
-  are none while `LCM_IGNORE_MESSAGE_PATTERNS` is set, and later none in a chat in which
-  LCM has a record of what it ignored. After you remove a pattern, a message without such
-  a record goes to the summary model again, early or at the compaction.
+- There are no early requests while `LCM_IGNORE_MESSAGE_PATTERNS` is set, and later none
+  in a chat in which LCM has a record of what it ignored. After you remove a pattern, a
+  message without such a record can go to the summary model, early or at the compaction.
+- LCM moves some large texts into a file when it stores a message, and a summary then
+  gets a reference. Such a text is never sent early. Its chunk and those after it are
+  written during the compaction.
 - It takes more summary calls. A new message from the user changes the focus of the
   summaries, so they are written again, and a chat that ends just below the threshold
   does not use them. The early calls have a circuit breaker of their own and a spend
-  guard with twice the calls, so they cannot use up the calls of a compaction.
+  guard with twice the calls, so they do not count against those of a compaction. They
+  share the limits of the provider, and a local model shares its time with them.
+- After a change of a model or an effort that LCM inherits from Hermes, an answer that
+  was asked for before still comes from the old one.
 - An early request does not name the store ids of its messages, because they may not
   be stored yet. The summary node has them, as always.
 
