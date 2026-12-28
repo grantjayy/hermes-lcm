@@ -871,10 +871,7 @@ class CompactionMixin:
                 prepares_ahead
                 and leaf_compacted_this_turn
                 and self._rest_can_stay_raw(
-                    candidate_raw,
-                    prompt_tokens=prompt_tokens_before,
-                    history_tokens=count_messages_tokens(messages),
-                    saved_tokens=prompt_tokens_before - estimated_active_tokens,
+                    candidate_raw, before=messages, after=working_messages, prompt_tokens=prompt_tokens_before
                 )
             ):
                 sweep_raw_drained = True

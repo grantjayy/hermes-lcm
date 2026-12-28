@@ -75,8 +75,8 @@ class _Call:
 class _Plan:
     """What the next compaction of one chat has to know about the summaries that were asked for."""
 
-    # First message of a chunk (its replay identity) -> messages and tokens in the chunk.
-    chunks: Dict[tuple, tuple[int, int]] = field(default_factory=dict)
+    # First message of a chunk (its replay identity) -> messages, characters and tokens in the chunk.
+    chunks: Dict[tuple, tuple[int, int, int]] = field(default_factory=dict)
     rest_closed: bool = False
     # Node ids, focus topic and key of each condensation.
     condensations: List[tuple[tuple[int, ...], Optional[str], str]] = field(default_factory=list)
@@ -88,6 +88,11 @@ def request_key(request: Dict[str, Any]) -> str:
     seen = {**request, "focus_topic": _normalized_focus_topic(request["focus_topic"])}
     text = json.dumps(seen, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _characters(messages: List[Dict[str, Any]]) -> int:
+    """Size of some messages, to see before each request whether they changed. Counting tokens takes long for images."""
+    return sum(len(str(message.get("content"))) + len(str(message.get("tool_calls"))) for message in messages)
 
 
 @contextlib.contextmanager
@@ -321,9 +326,9 @@ class PrepareAheadMixin:
         """Return the chunk that opens these messages if its summary was asked for early, else nothing."""
         if not messages:
             return []
-        length, tokens = self._early_plan().chunks.get(self._message_replay_identity(messages[0]), (0, 0))
+        length, characters, _ = self._early_plan().chunks.get(self._message_replay_identity(messages[0]), (0, 0, 0))
         chunk = messages[:length]
-        if len(chunk) < length or count_messages_tokens(chunk) != tokens:
+        if len(chunk) < length or _characters(chunk) != characters:
             return []
         # The history can have changed since. A tool result must still stay with its call.
         if length < len(messages) and messages[length].get("role") == "tool":
@@ -344,10 +349,11 @@ class PrepareAheadMixin:
             if self._is_replayed_context_scaffold_message(messages[start]):
                 start += 1
                 continue
-            chunk = self._early_chunk(messages[start:]) or self._select_oldest_leaf_chunk(messages[start:], limit)
+            known = self._early_chunk(messages[start:])
+            chunk = known or self._select_oldest_leaf_chunk(messages[start:], limit)
             if start + len(chunk) > end:
                 # It reaches into the fresh tail, so newer messages can still join it.
-                chunk = messages[start:end]
+                known, chunk = [], messages[start:end]
                 rest_tokens = count_messages_tokens(chunk)
                 if sweeping:
                     # A short rest is only written while the sweep has to wait anyway.
@@ -357,8 +363,11 @@ class PrepareAheadMixin:
                 if not close or rest_tokens < _MIN_CLOSED_REST_TOKENS:
                     break
                 plan.rest_closed = True
-            plan.chunks[self._message_replay_identity(chunk[0])] = (len(chunk), count_messages_tokens(chunk))
-            request = self._leaf_request(chunk, self._derive_auto_focus_topic(messages[start:]))
+            identity = self._message_replay_identity(chunk[0])
+            if not known:
+                plan.chunks[identity] = (len(chunk), _characters(chunk), count_messages_tokens(chunk))
+            focus_topic = self._derive_auto_focus_topic(messages[start:])
+            request = self._leaf_request(chunk, focus_topic, source_tokens=plan.chunks[identity][2])
             key = request_key(request)
             if not sweeping or prepared.is_asked(key) or not all(map(prepared.is_ready, keys)):
                 prepared.start(key, chat, self._early_call(request), retry=sweeping)
@@ -372,7 +381,12 @@ class PrepareAheadMixin:
         return tokens >= self.threshold_tokens * _MAX_RAW_REST
 
     def _rest_can_stay_raw(
-        self, rest: List[Dict[str, Any]], *, prompt_tokens: int, history_tokens: int, saved_tokens: int
+        self,
+        rest: List[Dict[str, Any]],
+        *,
+        before: List[Dict[str, Any]],
+        after: List[Dict[str, Any]],
+        prompt_tokens: int,
     ) -> bool:
         """Whether a sweep can end before the last messages outside the fresh tail.
 
@@ -380,13 +394,13 @@ class PrepareAheadMixin:
         is not worth a wait. It stays as it is and opens the first chunk of the next sweep, unless
         the chat would then be nearly full again.
 
-        ``prompt_tokens`` comes from the provider. LCM counts the other two itself, and its count is
-        often lower, so only their ratio is used.
+        ``prompt_tokens``, the size before the sweep, comes from the provider. LCM's own counts are
+        often lower, and far higher with images. So only the ratio of two of them is used.
         """
-        if self._rest_is_large(count_messages_tokens(rest)) or self._early_chunk(rest):
+        if self._early_chunk(rest) or self._rest_is_large(count_messages_tokens(rest)):
             return False
-        expected_prompt = prompt_tokens * (1 - saved_tokens / max(1, history_tokens))
-        return expected_prompt <= self.threshold_tokens * (1 - _MIN_COMPACTION_ROOM_FRACTION)
+        left = (count_messages_tokens(after) + self._summary_frontier_tokens()) / max(1, count_messages_tokens(before))
+        return prompt_tokens * left <= self.threshold_tokens * (1 - _MIN_COMPACTION_ROOM_FRACTION)
 
     def _end_early_sweep(self, target_tokens: int, focus_topic: Optional[str]) -> tuple[int, bool]:
         """Store the condensations that are ready and start the next ones.

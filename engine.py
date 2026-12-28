@@ -2258,10 +2258,12 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         chunk: List[Dict[str, Any]],
         focus_topic: Optional[str],
         *,
+        source_tokens: Optional[int] = None,
         store_ids: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
         """The request for a leaf summary. An early one has no ``store_ids``: its messages may not be stored yet."""
-        source_tokens = count_messages_tokens(chunk)
+        if source_tokens is None:
+            source_tokens = count_messages_tokens(chunk)
         return self._summary_request(
             self._serialize_messages(chunk),
             source_tokens=source_tokens,

@@ -16,6 +16,7 @@ import pytest
 
 import hermes_lcm.engine as engine_module
 import hermes_lcm.prepare_ahead as prepare_ahead
+import hermes_lcm.tokens as tokens_module
 from hermes_lcm import tools as lcm_tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -413,6 +414,30 @@ def test_a_rest_is_written_when_the_chat_would_stay_nearly_full(new_engine, mode
     assert_nothing_lost(engine, messages, result)
 
 
+def test_images_neither_slow_the_hook_nor_make_a_short_rest_look_expensive(new_engine, model, monkeypatch):
+    """LCM counts the data of an image as text, which is many times what the provider counts."""
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "iVBORw0K" * 20_000}}
+    engine = new_engine()
+    messages = history(7)
+    messages[2] = {**messages[2], "content": [{"type": "text", "text": "result-0 screenshot"}, image]}
+    before_request(engine, messages)
+    finish(engine)
+
+    counted = []
+    count = tokens_module._count_tokens_core
+    monkeypatch.setattr(tokens_module, "_count_tokens_core", lambda text: counted.append(len(text)) or count(text))
+    messages += work(7)
+    before_request(engine, messages)
+    finish(engine)
+    assert max(counted, default=0) < 10_000
+
+    messages += work(8)
+    result = compress(engine, messages)
+    assert not model.asked(early=False)
+    assert engine.get_status()["threshold_full_sweep"]["stop_reason"] == "short_rest_kept"
+    assert "result-7 data" in text_of(result)
+
+
 def test_the_kept_rest_opens_the_first_chunk_of_the_next_sweep(new_engine, model):
     engine = new_engine()
     messages = history(9)
@@ -441,7 +466,7 @@ def test_a_changed_history_does_not_part_a_result_from_its_call(new_engine, mode
 
     # The reminder is gone, and the messages behind it moved up. Make the size agree by chance.
     now = messages + turn(7)
-    chunks[identity] = (2, count_messages_tokens(now[24:26]))
+    chunks[identity] = (2, prepare_ahead._characters(now[24:26]), 0)
     assert now[26]["role"] == "tool"
     assert engine._early_chunk(now[24:]) == []
     result = compress(engine, now)
