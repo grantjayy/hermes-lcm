@@ -32,6 +32,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A user message right behind the summaries gets into the next summary. Hermes joins two
+  user messages in a row, and the summaries have the role `user`. LCM took the joined
+  text for old summaries and dropped all of it, so the message was in no summary. The
+  message store kept it.
 - A compaction again makes progress when the chat already shows the summary of its
   oldest messages. Hermes can put the previous reply back after a compaction. LCM then
   reused the summary of that reply and stopped, Hermes put the reply back again, and

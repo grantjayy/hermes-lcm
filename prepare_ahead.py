@@ -370,8 +370,11 @@ class PrepareAheadMixin:
         keys: list[str] = []
         while start < end and len(keys) < _THRESHOLD_FULL_SWEEP_MAX_PASSES:
             if self._is_replayed_context_scaffold_message(messages[start]):
-                start += 1
-                continue
+                joined = self._message_joined_to_summaries(messages[start])
+                if joined is None:
+                    start += 1
+                    continue
+                messages = [*messages[:start], joined, *messages[start + 1:]]
             known = self._early_chunk(messages[start:])
             chunk = known or self._select_oldest_leaf_chunk(messages[start:], limit)
             if start + len(chunk) > end:

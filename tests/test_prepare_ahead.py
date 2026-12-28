@@ -219,6 +219,27 @@ def test_a_sweep_stores_the_early_summaries_in_order(new_engine, model):
     assert "result-6 data" in shown
 
 
+def test_an_early_summary_starts_with_the_message_joined_to_the_summaries(new_engine, model):
+    engine = new_engine()
+    messages = history(7)
+    chat = compress(engine, messages)
+    assert [message["role"] for message in chat[:2]] == ["user", "user"]
+    # Hermes joins the two before its next request.
+    chat = [{"role": "user", "content": chat[0]["content"] + "\n\n" + chat[1]["content"]}, *chat[2:]]
+    chat += history(6, start=7)
+    model.requests.clear()
+
+    before_request(engine, chat)
+    finish(engine)
+    compress(engine, chat)
+
+    assert ["ask-6", "ask-7"] in [
+        [name for name in found if name.startswith("ask")] for found in model.asked(early=True)
+    ]
+    assert not [found for found in model.asked(early=False) if "ask-6" in found]
+    assert sum("ask-6" in found for found in covered(engine)) == 1
+
+
 def test_a_message_that_the_host_takes_back_is_not_stored(new_engine, model):
     """Hermes adds reminders to itself during a turn and removes them when it ends."""
     engine = new_engine()

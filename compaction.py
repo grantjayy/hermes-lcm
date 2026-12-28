@@ -719,8 +719,17 @@ class CompactionMixin:
                 candidate_start += 1
             if candidate_start > leading_anchor_count:
                 dropped_replayed_scaffold_messages = True
-                working_messages = working_messages[:leading_anchor_count] + working_messages[candidate_start:]
-                pressure_messages = pressure_messages[:leading_anchor_count] + pressure_messages[candidate_start:]
+                joined = [
+                    message
+                    for shown in working_messages[leading_anchor_count:candidate_start]
+                    if (message := self._message_joined_to_summaries(shown)) is not None
+                ]
+                working_messages = (
+                    working_messages[:leading_anchor_count] + joined + working_messages[candidate_start:]
+                )
+                pressure_messages = (
+                    pressure_messages[:leading_anchor_count] + joined + pressure_messages[candidate_start:]
+                )
                 candidate_start = leading_anchor_count
                 fresh_tail_start = self._fresh_tail_start(pressure_messages)
                 if fresh_tail_start <= leading_anchor_count:
