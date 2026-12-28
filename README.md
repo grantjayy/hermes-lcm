@@ -586,18 +586,21 @@ suits it, because it makes these chunks larger.
 - Each answer waits in memory for exactly the same request: the same text, model,
   effort, length, instructions and focus. The compaction asks the model itself if
   anything differs or an early call has failed. If an answer is still being written,
-  the compaction waits for the rest of it.
+  the compaction waits for the rest of it. A model that LCM inherits from Hermes and
+  that you change in between applies from the next early call on.
 - Only the model calls move. The compaction picks the chunks, stores the summaries
   and assembles the context at the same point and in the same order as before. Until
   then no request changes, so the provider's prompt cache stays valid, and LCM stores
   no summary. A crash, a restart or `/stop` leaves nothing half done.
 - A short rest whose summary is not ready stays in the chat word for word until the
-  next compaction. It is at most 6.5% of the threshold, and it is written after all if
-  the chat would be nearly full again. Summaries of summaries are written after a
+  next compaction. It is at most 6.5% of the threshold. It is written after all if the
+  chat would be nearly full again, or if it starts with a user message, because Hermes
+  can join that message onto the summaries. Summaries of summaries are written after a
   compaction and stored by the next one.
-- It is for chats in which a person waits. Cron jobs, Kanban workers and subagents
-  write their summaries when they need them, and so does a chat while
-  `LCM_IGNORE_MESSAGE_PATTERNS` is set.
+- `/stop` during a compaction also ends the calls that it waits for.
+- It is for chats in which a person waits. Cron jobs, Kanban workers, subagents and
+  messages from other agents write their summaries when they need them, and so does a
+  chat in which `LCM_IGNORE_MESSAGE_PATTERNS` has ignored something.
 - It takes more summary calls. A new message from the user changes the focus of the
   summaries, so they are written again, and a chat that ends just below the threshold
   does not use them. The early calls have a circuit breaker of their own and a spend

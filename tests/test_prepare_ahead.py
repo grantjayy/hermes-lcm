@@ -10,14 +10,14 @@ import sqlite3
 import sys
 import threading
 import time
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 import hermes_lcm.engine as engine_module
 import hermes_lcm.prepare_ahead as prepare_ahead
 import hermes_lcm.tokens as tokens_module
-from hermes_lcm import tools as lcm_tools
+from hermes_lcm import message_patterns, tools as lcm_tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.prepare_ahead import PreparedSummaries
@@ -48,8 +48,13 @@ def work(index, words=60):
     return turn(index, words)[1:]
 
 
-# Exactly two turns. The smallest message of a turn does not fit any more.
-CHUNK = count_messages_tokens(history(2)) + 10
+def running(turns, steps=2):
+    """A chat in which the last turn has taken some more steps, as it mostly has when the chat gets full."""
+    return history(turns) + [message for index in range(turns, turns + steps) for message in work(index)]
+
+
+# Exactly two turns. Even a tool call does not fit any more.
+CHUNK = count_messages_tokens(history(2)) + 5
 
 
 def text_of(messages):
@@ -196,11 +201,11 @@ def test_the_hook_asks_for_the_full_chunks_and_stores_nothing(new_engine, model)
 
 def test_a_sweep_stores_the_early_summaries_in_order(new_engine, model):
     engine = new_engine()
-    messages = history(7)
+    messages = running(6)
     before_request(engine, messages)
     finish(engine)
 
-    messages += work(7)
+    messages += work(8)
     result = compress(engine, messages)
 
     assert not model.asked(early=False)
@@ -211,7 +216,7 @@ def test_a_sweep_stores_the_early_summaries_in_order(new_engine, model):
     assert (status["stop_reason"], status["status"]) == ("short_rest_kept", "completed")
     shown = text_of(result)
     assert shown.index("SUMMARY ask-0") < shown.index("SUMMARY ask-2") < shown.index("SUMMARY ask-4")
-    assert "ask-6 word" in shown and "result-6 data" in shown
+    assert "result-6 data" in shown
 
 
 def test_a_message_that_the_host_takes_back_is_not_stored(new_engine, model):
@@ -291,10 +296,10 @@ def test_a_new_focus_gets_new_summaries(new_engine, model):
 
 def test_a_new_focus_stops_the_calls_for_the_old_one(new_engine, model):
     engine = new_engine()
-    messages = history(7)
+    messages = running(6, steps=1)
     model.held["ask-0"] = threading.Event()
     before_request(engine, messages)
-    model.wait_for(3)
+    model.wait_for(2)
     old = next(call for call in engine._storage.prepared._calls.values() if not call.done.is_set())
 
     before_request(engine, messages + work(7))
@@ -372,45 +377,45 @@ def test_an_explicit_focus_gets_its_own_summaries(new_engine, model):
 
 def test_the_last_chunk_is_closed_shortly_before_the_threshold(new_engine, model):
     engine = new_engine()
-    messages = history(8)
+    messages = running(6, steps=3)
     before_request(engine, messages, share=0.97)
     finish(engine)
-    assert "ask-6" in [found[0] for found in model.asked(early=True)]
+    assert "result-6" in [found[0] for found in model.asked(early=True)]
 
-    messages += [{"role": "assistant", "content": "answer-90 " + "word " * 20}, *work(8)]
+    messages += [{"role": "assistant", "content": "answer-90 " + "word " * 20}, *work(9)]
     before_request(engine, messages[:-4], share=0.98)  # one short chunk per compaction is enough
     finish(engine)
     assert len(model.requests) == 4
     result = compress(engine, messages)
 
     assert not model.asked(early=False)
-    assert [found[0] for found in covered(engine)] == ["ask-0", "ask-2", "ask-4", "ask-6"]
+    assert [found[0] for found in covered(engine)] == ["ask-0", "ask-2", "ask-4", "result-6"]
     assert_nothing_lost(engine, messages, result)
 
 
 def test_a_large_rest_is_not_left_in_the_chat(new_engine, model):
     engine = new_engine()
-    messages = history(8)
+    messages = running(6)
     before_request(engine, messages)
     finish(engine)
 
-    messages += work(8, words=10) + work(9)  # the seventh to the ninth turn: more than the limit, less than a chunk
+    messages += work(8, words=10) + work(9)  # the rest is now more than the limit and less than a chunk
     result = compress(engine, messages)
 
-    assert [found[0] for found in model.asked(early=False)] == ["ask-6"]
+    assert [found[0] for found in model.asked(early=False)] == ["result-6"]
     assert_nothing_lost(engine, messages, result)
-    assert "ask-6 word" not in text_of(result)
+    assert "result-6 data" not in text_of(result)
 
 
 def test_a_rest_is_written_when_the_chat_would_stay_nearly_full(new_engine, model):
     engine = new_engine(fresh_tail_count=88)
-    messages = history(25)  # three turns outside the fresh tail: one chunk and a short rest
+    messages = running(2, steps=1) + history(22, start=3)  # outside the fresh tail: one chunk and a short rest
     before_request(engine, messages)
     finish(engine)
 
     result = compress(engine, messages)
 
-    assert [found[0] for found in model.asked(early=False)] == ["ask-2"]
+    assert [found[0] for found in model.asked(early=False)] == ["result-2"]
     assert_nothing_lost(engine, messages, result)
 
 
@@ -440,16 +445,43 @@ def test_images_neither_slow_the_hook_nor_make_a_short_rest_look_expensive(new_e
 
 def test_the_kept_rest_opens_the_first_chunk_of_the_next_sweep(new_engine, model):
     engine = new_engine()
-    messages = history(9)
-    before_request(engine, messages[:-4])
+    messages = running(6)
+    before_request(engine, messages)
     finish(engine)
+    messages += work(8)
     chat = compress(engine, messages)
+    assert engine.get_status()["threshold_full_sweep"]["stop_reason"] == "short_rest_kept"
     assert not engine.should_compress_preflight(chat)  # the rest alone starts no compaction
 
     more = history(7, start=9)
     result = compress(engine, chat + more)
 
-    assert covered(engine)[3][0] == "ask-6"
+    assert covered(engine)[3][0] == "result-6"
+    assert_nothing_lost(engine, messages + more, result)
+
+
+def joined_by_the_host(messages):
+    """Hermes joins two user messages in a row, also when the first one holds the summaries."""
+    chat = []
+    for message in messages:
+        if chat and chat[-1]["role"] == message["role"] == "user":
+            chat[-1] = {**chat[-1], "content": f"{chat[-1]['content']}\n\n{message['content']}"}
+        else:
+            chat.append(message)
+    return chat
+
+
+def test_a_user_message_is_not_lost_with_the_summaries_before_it(new_engine, model):
+    engine = new_engine()
+    messages = history(7)
+    before_request(engine, messages)
+    finish(engine)
+    messages += work(7)  # the end of the backlog starts with the seventh user message
+    chat = joined_by_the_host(compress(engine, messages))
+
+    more = work(8) + history(7, start=9)
+    result = compress(engine, chat + more)
+
     assert_nothing_lost(engine, messages + more, result)
 
 
@@ -528,32 +560,72 @@ def test_a_sweep_waits_for_a_summary_that_is_being_written(new_engine, model):
     assert_nothing_lost(engine, messages, result)
 
 
-def test_a_stop_ends_the_wait_and_stores_no_further_summary(new_engine, model, host):
+def test_a_stop_ends_the_calls_and_stores_no_further_summary(new_engine, model, host):
     client, _ = host
     engine = new_engine()
-    messages = history(7)
-    model.held["ask-2"] = threading.Event()
+    messages = history(13)
+    for name in ("ask-2", "ask-4", "ask-6", "ask-8"):
+        model.held[name] = threading.Event()
     before_request(engine, messages)
-    model.wait_for(3)
+    model.wait_for(5)  # the first one is ready, four are being written, and the last one waits for a slot
+    calls = list(engine._storage.prepared._calls.values())
+    another = threading.Event()
+    engine._storage.prepared.start("another chat", "another chat", lambda: (another.wait(WAIT), ("summary", 1))[1])
 
     stopped = threading.Event()
     threading.Timer(0.3, stopped.set).start()
-    messages += work(7)
+    messages += work(13)
     with client.aux_interrupt_protection(cancel_check=stopped.is_set), pytest.raises(client.AuxiliaryExplicitCancellation):
         compress(engine, messages)
     assert [found[0] for found in covered(engine)] == ["ask-0"]
-    model.held["ask-2"].set()
-    finish(engine)
+    assert [call.cancelled.is_set() for call in calls] == [False] + 5 * [True]
+    assert engine._storage.prepared.is_asked("another chat")
 
-    # Every summary is ready now. A stop must still keep all of them out of the database.
-    with client.aux_interrupt_protection(cancel_check=stopped.is_set), pytest.raises(client.AuxiliaryExplicitCancellation):
-        compress(engine, messages)
+    another.set()
+    for gate in model.held.values():
+        gate.set()
+    for call in calls:
+        assert call.done.wait(WAIT)
+    assert len(model.requests) == 5  # no further one after the stop
     assert [found[0] for found in covered(engine)] == ["ask-0"]
 
     result = compress(engine, messages)
-    assert [found[0] for found in covered(engine)] == ["ask-0", "ask-2", "ask-4", "ask-6"]
-    assert not model.asked(early=False)
+    assert [found[0] for found in covered(engine)][:6] == ["ask-0", "ask-2", "ask-4", "ask-6", "ask-8", "ask-10"]
     assert_nothing_lost(engine, messages, result)
+
+
+def test_an_error_leaves_the_calls_for_the_next_try(new_engine, model, monkeypatch):
+    engine = new_engine()
+    messages = running(6)
+    model.held["ask-2"] = threading.Event()
+    before_request(engine, messages)
+    model.wait_for(3)
+    messages += work(8)
+    with monkeypatch.context() as broken, pytest.raises(ValueError):
+        broken.setattr(engine._dag, "add_node", lambda node: (_ for _ in ()).throw(ValueError("disk")))
+        compress(engine, messages)
+
+    model.held["ask-2"].set()
+    assert_nothing_lost(engine, messages, compress(engine, messages))
+    assert not model.asked(early=False)
+    assert len(model.requests) == len({request["text"] for request in model.requests})  # nothing twice
+
+
+def test_a_stop_keeps_what_is_ready_out_of_the_database(new_engine, model, host):
+    client, _ = host
+    engine = new_engine()
+    messages = running(6)
+    before_request(engine, messages)
+    finish(engine)
+
+    messages += work(8)
+    with client.aux_interrupt_protection(cancel_check=lambda: True), pytest.raises(client.AuxiliaryExplicitCancellation):
+        compress(engine, messages)
+    assert not leaves(engine)
+
+    assert_nothing_lost(engine, messages, compress(engine, messages))
+    assert not model.asked(early=False)
+    assert len(model.requests) == 3
 
 
 def test_the_host_sees_that_the_awaited_summary_makes_progress(new_engine, monkeypatch, host):
@@ -672,12 +744,12 @@ def test_two_chats_at_the_same_time_keep_their_own_summaries(new_engine, model):
 
 def test_a_background_compaction_uses_what_the_chat_prepared(new_engine, model):
     chat = new_engine()
-    messages = history(7)
+    messages = running(6)
     before_request(chat, messages)
     finish(chat)
 
     background = new_engine(clone_of=chat)
-    messages += work(7)
+    messages += work(8)
     result = compress(background, messages)
 
     assert not model.asked(early=False)
@@ -770,6 +842,27 @@ def test_condensations_are_written_after_a_sweep_and_stored_by_the_next(new_engi
     assert not [request for request in model.requests if request["depth"] and not request["early"]]
 
 
+def test_a_late_condensation_is_the_one_that_the_sweep_would_have_written(new_engine, model):
+    """It is stored one sweep later, but it was asked for when today's sweep asks, with the same focus."""
+    early = new_engine(session="early", summary_prefix_target_tokens=60)
+    plain = new_engine(session="plain", summary_prefix_target_tokens=60, prepare_ahead_enabled=False)
+    messages, new = history(9), history(9, start=9)
+    chats = {engine: compress(engine, messages) for engine in (early, plain)}
+    finish(early)
+    for engine, chat in chats.items():
+        compress(engine, chat + new)
+
+    def first(session):
+        node = early._dag.get_session_nodes(session, depth=1)[0]
+        sources = [early._dag.get_node(node_id).summary for node_id in node.source_ids]
+        request = next(request for request in model.requests if request["depth"] == 1
+                       and request["source_provenance"]["node_ids"] == node.source_ids)
+        return node.summary, sources, request["focus_topic"], request["text"], request["token_budget"]
+
+    assert first("early") == first("plain")
+    assert "ask-8" in first("early")[2]  # the focus of the first sweep, in both
+
+
 def test_a_condensation_is_dropped_when_its_sources_are_gone(new_engine, model):
     engine = new_engine(summary_prefix_target_tokens=60)
     _, chat = long_chat(engine, 1)
@@ -781,6 +874,37 @@ def test_a_condensation_is_dropped_when_its_sources_are_gone(new_engine, model):
 
     sources = [source for node in engine._dag.get_session_nodes(SESSION, depth=1) for source in node.source_ids]
     assert set(planned) <= set(sources) and len(sources) == len(set(sources))
+
+
+def test_a_condensation_for_other_settings_is_not_stored(new_engine, model):
+    engine = new_engine(summary_prefix_target_tokens=60)
+    _, chat = long_chat(engine, 1)
+    assert engine._early_plan().condensations
+
+    engine._config.custom_instructions = "Keep every date."
+    compress(engine, chat + history(4, start=9))  # two more leaves: too few to condense at once
+    finish(engine)
+
+    assert not engine._dag.get_session_nodes(SESSION, depth=1)
+    asked = [request["custom_instructions"] for request in model.requests if request["depth"]]
+    assert asked[0] == "" and set(asked[1:]) == {"Keep every date."}  # asked again, with the new settings
+
+
+def test_an_early_condensation_is_not_used_after_the_switch_is_off(new_engine, model):
+    engine = new_engine(summary_prefix_target_tokens=60, fresh_tail_count=12)
+    messages = history(11)
+    chat = compress(engine, messages)
+    finish(engine)
+    planned, focus_topic, _ = engine._early_plan().condensations[0]
+
+    # Only work follows, so the next compaction has the same focus and asks for the same condensation.
+    engine._config.prepare_ahead_enabled = False
+    asked = len(model.requests)
+    compress(engine, chat + [message for index in range(11, 15) for message in work(index)] + messages[-12:])
+
+    live = [request for request in model.requests[asked:] if request["depth"]]
+    assert (list(planned), focus_topic) in [(request["source_provenance"]["node_ids"], request["focus_topic"]) for request in live]
+    assert not [request for request in live if request["early"]]
 
 
 def test_a_prefix_far_above_its_target_is_condensed_at_once(new_engine, model):
@@ -801,6 +925,7 @@ def test_a_prefix_far_above_its_target_is_condensed_at_once(new_engine, model):
     ({}, "cron"),
     ({}, "subagent"),
     ({}, "oneshot"),
+    ({}, "a2a"),
 ])
 def test_where_early_summaries_stay_off(new_engine, model, settings, source):
     engine = new_engine(source=source, **settings)
@@ -821,6 +946,38 @@ def test_a_chat_with_ignored_messages_gets_none(new_engine, model):
     before_request(engine, messages, share=0.99)
     compress(engine, messages)
     assert model.requests and not model.asked(early=True)
+
+
+def test_what_was_ignored_once_stays_out_of_every_request(new_engine, model, monkeypatch):
+    """The pattern is gone after a restart. The reply to an ignored message must still not reach the model."""
+    class Pattern:  # the package "regex" is optional
+        def __init__(self, pattern):
+            self.pattern, self._compiled = pattern, re.compile(pattern)
+
+        def search(self, text, *, timeout=None):
+            return self._compiled.search(text)
+
+    monkeypatch.setattr(message_patterns, "_regex_engine", SimpleNamespace(error=re.error, compile=Pattern))
+    engine = new_engine(ignore_message_patterns=["SECRET"])
+    chat = compress(engine, [
+        *history(7),
+        {"role": "user", "content": "SECRET " + "word " * 60},
+        {"role": "assistant", "content": "note-1 answers it " + "word " * 60},
+        *history(1, start=7)[:1],
+        {"role": "assistant", "content": "answer-7 " + "word " * 60},
+        *history(1, start=8)[:1],
+    ])
+    assert "note-1" in text_of(chat)
+    engine.shutdown()
+
+    engine = new_engine()
+    chat += work(8) + history(9, start=9)
+    before_request(engine, chat)
+    finish(engine)
+    compress(engine, chat)
+
+    assert len(leaves(engine)) > 6
+    assert not [request for request in model.requests if "note-1" in request["names"]]
 
 
 def test_a_session_that_the_host_does_not_know_gets_none(new_engine, model, tmp_path):

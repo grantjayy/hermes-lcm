@@ -1051,6 +1051,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
             backoff_seconds=self._summary_spend_guard.backoff_seconds,
         )
         self._early_leaves_used = 0
+        self._sweep_calls: set[str] = set()
         self._attended_chat: tuple[str, bool] = ("", False)
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
@@ -7094,11 +7095,13 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         *,
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        answer: Optional[tuple[str, int]] = None,
     ) -> tuple[int, int, int]:
         """Persist one same-depth condensation and return source/output tokens and level.
 
-        With a ``deadline`` (threshold full sweep) a level 3 raw cut raises instead
-        of replacing the existing summaries.
+        ``answer`` is what the model said to an early request for these nodes. Without
+        it, the model is asked now. With a ``deadline`` (threshold full sweep) a level 3
+        raw cut raises instead of replacing the existing summaries.
         """
         if not nodes:
             raise ValueError("condensation requires at least one summary node")
@@ -7107,7 +7110,6 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
             raise ValueError("condensation requires same-depth summary nodes")
         request = self._condensation_request(nodes, focus_topic)
         source_tokens = request["source_tokens"]
-        answer = self._storage.prepared.take(request_key(request))
         if answer is None:
             # As for a leaf: the deadline decides whether a call starts, not its timeout.
             if deadline is not None and time.monotonic() >= deadline:

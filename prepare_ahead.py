@@ -45,6 +45,9 @@ _CONDENSE_NOW_AT_TARGETS = 3
 # A condensation asks for 40% of its source.
 _CONDENSATION_SAVES = 0.6
 
+# Nobody waits at a screen in these sessions. "a2a" holds the messages of another agent.
+_NOBODY_WAITS = _UNATTENDED_SOURCES | {"a2a"}
+
 _POLL_SECONDS = 0.25
 _MAX_PLANS = 256
 
@@ -241,13 +244,20 @@ class PreparedSummaries:
         check()
         return call.answer
 
+    def stop(self, keys: Collection[str]) -> None:
+        """Stop those of these calls that are unfinished."""
+        with self._lock:
+            for key in keys:
+                call = self._calls.get(key)
+                if call is not None and not call.done.is_set():
+                    call.cancelled.set()
+                    del self._calls[key]
+
     def cancel(self, chat: Optional[str] = None, *, keep: Collection[str] = ()) -> None:
         """Stop the unfinished calls of one chat, or of all chats."""
         with self._lock:
-            for key, call in list(self._calls.items()):
-                if key not in keep and chat in (None, call.chat) and not call.done.is_set():
-                    call.cancelled.set()
-                    del self._calls[key]
+            keys = [key for key, call in self._calls.items() if key not in keep and chat in (None, call.chat)]
+        self.stop(keys)
 
     def forget(self, chat: str) -> None:
         """The chat was reset: nothing that it asked for is needed again."""
@@ -294,12 +304,25 @@ class PrepareAheadMixin:
         return bool(
             live_switch("prepare_ahead_enabled", self._config, self._hermes_home)
             and self._config.threshold_full_sweep_enabled
-            # Only compress() knows how to leave ignored messages out of a request.
-            and not self._compiled_ignore_message_patterns
             and self._session_id
             and not self._bypasses_lcm_context_management()
             and self._is_attended_chat()
+            and not self._leaves_messages_out()
         )
+
+    def _leaves_messages_out(self) -> bool:
+        """Whether a summary of this chat may have to do without some messages. Only compress() knows which.
+
+        What a pattern has ignored stays out after the pattern is gone, and so do the replies to it.
+        """
+        if self._compiled_ignore_message_patterns:
+            return True
+        keys = [*self._ignored_placeholder_metadata_keys(), *self._ignored_dependent_reply_metadata_keys()]
+        try:
+            return any(self._store.read_metadata_json(key) for key in keys)
+        except Exception:
+            logger.debug("LCM cannot tell what was ignored in session %s", self._session_id, exc_info=True)
+            return True
 
     def _is_attended_chat(self) -> bool:
         """Whether a person waits in this session. An unattended run loses nothing by waiting itself."""
@@ -312,7 +335,7 @@ class PrepareAheadMixin:
                 source = None
             if source is None:
                 return False
-            attended = source not in _UNATTENDED_SOURCES
+            attended = source not in _NOBODY_WAITS
             self._attended_chat = (self._session_id, attended)
         return attended
 
@@ -376,7 +399,15 @@ class PrepareAheadMixin:
             start += len(chunk)
         # A new message from the user changes the focus, and so every request. Calls for the old
         # requests would only hold the slots.
-        prepared.cancel(chat, keep={*keys, *(key for *_, key in plan.condensations)})
+        wanted = {*keys, *(key for *_, key in plan.condensations)}
+        prepared.cancel(chat, keep=wanted)
+        if sweeping:
+            self._sweep_calls = wanted
+
+    def _stop_sweep_calls(self) -> None:
+        """End what a stopped sweep asked for. Without this, only its wait would end."""
+        if self._sweep_calls and self._storage is not None:
+            self._storage.prepared.stop(self._sweep_calls)
 
     def _rest_is_large(self, tokens: int) -> bool:
         return tokens >= self.threshold_tokens * _MAX_RAW_REST
@@ -398,6 +429,10 @@ class PrepareAheadMixin:
         ``prompt_tokens``, the size before the sweep, comes from the provider. LCM's own counts are
         often lower, and far higher with images. So only the ratio of two of them is used.
         """
+        # The host can join a user message onto the summaries before it. The next sweep would then drop
+        # it together with them. And a tool result does not stay in a chat without its call.
+        if rest[0].get("role") != "assistant":
+            return False
         if self._early_chunk(rest) or self._rest_is_large(count_messages_tokens(rest)):
             return False
         left = (count_messages_tokens(after) + self._summary_frontier_tokens()) / max(1, count_messages_tokens(before))
@@ -423,11 +458,13 @@ class PrepareAheadMixin:
         stored = 0
         unfinished = []
         for node_ids, focus_topic, key in plan.condensations:
-            if not all(node_id in frontier for node_id in node_ids):
-                continue
-            if prepared.is_ready(key):
+            nodes = [frontier[node_id] for node_id in node_ids if node_id in frontier]
+            if len(nodes) < len(node_ids) or request_key(self._condensation_request(nodes, focus_topic)) != key:
+                continue  # another compaction has condensed them, or the settings have changed
+            answer = prepared.take(key) if prepared.is_ready(key) else None
+            if answer is not None:
                 try:
-                    self._condense_summary_nodes([frontier[node_id] for node_id in node_ids], focus_topic=focus_topic)
+                    self._condense_summary_nodes(nodes, focus_topic=focus_topic, answer=answer)
                     stored += 1
                 except Exception:
                     logger.warning("LCM could not store an early condensation", exc_info=True)

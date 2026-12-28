@@ -479,9 +479,11 @@ class CompactionMixin:
                 self._last_compaction_left_room and result != messages
             )
             return result
-        except BaseException:
+        except BaseException as exc:
             self._last_compression_status = "error"
             self._last_compression_noop_reason = ""
+            if not isinstance(exc, Exception):  # a stop. After an error, the next try uses the answers.
+                self._stop_sweep_calls()
             raise
 
     def _remember_compress_boundary(
@@ -682,6 +684,7 @@ class CompactionMixin:
         prepares_ahead = threshold_full_sweep_active and not explicit_focus_topic and self._prepares_ahead()
         prompt_tokens_before = estimated_active_tokens
         self._early_leaves_used = 0
+        self._sweep_calls = set()
 
         noop_reason = "no eligible raw backlog outside fresh tail"
         sweep_stop_reason = ""
