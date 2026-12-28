@@ -730,6 +730,22 @@ def test_an_old_confirmation_does_not_cost_the_summaries(monkeypatch):
     assert "Update the server" in block
 
 
+def test_an_order_that_mentions_an_old_confirmation_keeps_its_other_words(monkeypatch):
+    def expire(history, *, now):
+        phrases = ("confirm reboot", "yes, delete everything")
+        return [{**row, "content": "[EXPIRED]"} if any(p in row["content"].lower() for p in phrases) else row for row in history]
+
+    monkeypatch.setitem(sys.modules, "agent.replay_cleanup", SimpleNamespace(strip_stale_dangerous_confirmations=expire))
+    order = (
+        "Prepare the upgrade.\n\nThe old \"Confirm reboot\" text stays in the list. Fix that.\n"
+        "Yes, delete everything in the scratch folder, but do not restart the server.\nCONFIRM REBOOT"
+    )
+    assert (
+        "Prepare the upgrade.\n\nThe old \"[EXPIRED]\" text stays in the list. Fix that.\n"
+        "[EXPIRED] in the scratch folder, but do not restart the server.\n[EXPIRED]\n</user_message>"
+    ) in render_user_messages(messages(order), 20_000)
+
+
 def test_no_messages_make_no_block():
     assert render_user_messages([], 20_000) == ""
 

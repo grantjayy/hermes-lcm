@@ -16,6 +16,7 @@ import json
 import re
 import sqlite3
 import time
+from bisect import bisect_left
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -310,16 +311,28 @@ def _shorten(text: str, limit: int) -> str:
 
 
 def _without_old_confirmation(text: str) -> str:
-    """Put the host's note in the place of an old "confirm reboot", as the host does in its own history.
+    """Put the host's note in the place of an old "confirm reboot", and keep everything around it.
 
     The host replaces every row that still has one. In this block, that would take the summaries below with it.
+    Only the phrase goes: a long order that mentions one would otherwise lose its conditions.
     """
     try:
         from agent.replay_cleanup import strip_stale_dangerous_confirmations
     except ImportError:  # a host without this rule
         return text
-    row = {"role": "user", "content": text, "timestamp": 0}
-    return strip_stale_dangerous_confirmations([row], now=time.time())[0]["content"]
+
+    now = time.time()
+
+    def replaced(part: str) -> str:
+        return strip_stale_dangerous_confirmations([{"role": "user", "content": part, "timestamp": 0}], now=now)[0]["content"]
+
+    kept, rest = "", text
+    while (note := replaced(rest)) != rest:
+        # The host only says whether a text holds a phrase, so look for the end and then the start of the first one.
+        end = bisect_left(range(len(rest)), True, key=lambda stop: replaced(rest[:stop]) != rest[:stop])
+        start = bisect_left(range(end), True, key=lambda begin: replaced(rest[begin:end]) == rest[begin:end]) - 1
+        kept, rest = f"{kept}{rest[:start]}{note}", rest[end:]
+    return kept + rest
 
 
 def _sent(message: UserMessage) -> str:
