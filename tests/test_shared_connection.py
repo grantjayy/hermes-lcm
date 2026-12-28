@@ -12,11 +12,12 @@ def test_chats_that_read_at_the_same_time_get_their_own_rows(tmp_path):
         store.append_batch(chat, [{"role": "user", "content": f"{chat} {index}"} for index in range(20)], [5] * 20)
         store.write_metadata_json([chat], f'"{chat}"')
     wrong = []
-    start, end = threading.Barrier(len(chats)), time.monotonic() + 1
+    start = threading.Barrier(len(chats))
 
     def read(chat):
         expected = [f"{chat} {index}" for index in range(20)]
         start.wait()
+        end = time.monotonic() + 1
         while time.monotonic() < end and not wrong:
             try:
                 rows = [row["content"] for row in store.iter_session_message_identities(chat)]
