@@ -17,7 +17,7 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   `LCM_KEPT_USER_MESSAGES_MAX_TOKENS`, keeps what people wrote word for word above the
   summaries through every compaction. Before, LCM kept one message for one compaction,
   and that was often a background result that the host had sent with the role `user`.
-  It is off by default.
+  A one-shot session keeps the order that started it. It is off by default.
 - `lcm.prepare_ahead_enabled` in `config.yaml`, or `LCM_PREPARE_AHEAD_ENABLED`, writes
   the summaries of the next threshold full sweep while the chat still works. The
   compaction still stores them in order, and it takes an early answer only for exactly

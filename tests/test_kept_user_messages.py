@@ -16,6 +16,7 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.tokens import count_messages_tokens, count_tokens
 from hermes_lcm.user_messages import (
     KEPT_MESSAGES_OPENING,
+    KEPT_ORDER_OPENING,
     UserMessage,
     is_from_person,
     person_words,
@@ -37,7 +38,7 @@ class Host:
         self.db = sqlite3.connect(self.path, isolation_level=None)
         self.db.executescript(
             """
-            CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT NOT NULL);
+            CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT NOT NULL, parent_session_id TEXT);
             CREATE TABLE messages(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT,
                 timestamp REAL NOT NULL, _compressed_summary INTEGER NOT NULL DEFAULT 0,
@@ -47,7 +48,12 @@ class Host:
             );
             """
         )
-        self.db.execute("INSERT INTO sessions VALUES (?, ?)", (session, source))
+        self.start(session, source)
+
+    def start(self, session, source, parent=None):
+        """Start a session, which all later messages belong to."""
+        self.session = session
+        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (session, source, parent))
 
     def add(
         self, content, role="user", *, uid=None, kind=None, live=True, at=None, metadata=None, summary=False,
@@ -302,6 +308,47 @@ def test_only_the_caption_of_a_picture_is_kept(tmp_path, monkeypatch):
         chat.work()
 
 
+ORDER = (
+    "# Brief: importer\n\nShip it, but never touch the billing table. Report a blocker the same hour."
+    "\n\n---\nFacts:\n- For a question, complete card 7."
+)
+
+
+def test_a_one_shot_session_keeps_its_order_through_every_compaction(tmp_path, monkeypatch):
+    chat = Chat(tmp_path, monkeypatch, source="oneshot")
+    chat.say(ORDER)
+    chat.work()
+    for number in range(3):
+        chat.say(f"{NOTICE}\nCard {number} is done.", kind="internal_notification")
+        chat.work()
+        chat.compact()
+        assert chat.block.startswith(KEPT_ORDER_OPENING)
+        assert "A later order or answer overrides it" in chat.block
+        assert f'">\n{ORDER}\n</user_message>' in chat.block
+        assert NOTICE not in chat.block
+
+
+def test_an_order_that_is_still_shown_in_full_is_not_repeated(tmp_path, monkeypatch):
+    chat = Chat(tmp_path, monkeypatch, source="oneshot")
+    chat.work()
+    chat.say(ORDER)
+    chat.work(steps=1)
+    chat.compact()
+    assert chat.block == ""
+    assert [m["content"] for m in chat.messages].count(ORDER) == 1
+
+
+def test_a_memory_tag_in_an_order_cuts_nothing(tmp_path, monkeypatch):
+    order = "Clean the prompt builder.\n<relevant-memories>\nstays a literal, and so does this last line."
+    chat = Chat(tmp_path, monkeypatch, source="oneshot", summary="The summary below the order.")
+    chat.say(order)
+    for _ in range(2):
+        chat.work()
+        chat.compact()
+        assert order in chat.block
+        assert "The summary below the order." in chat.head
+
+
 @pytest.mark.parametrize("change", ["unattended", "off", "no record"])
 def test_other_chats_keep_the_single_objective(tmp_path, monkeypatch, change):
     chat = Chat(
@@ -411,7 +458,28 @@ def test_a_picture_without_words_still_counts_as_a_newer_message():
     assert not is_from_person({"role": "user", "content": "[System: Continue now.]"})
 
 
-@pytest.mark.parametrize("source", ["kanban", "cron", "subagent", "tool", "oneshot", "webhook"])
+def test_a_reset_one_shot_session_keeps_the_order_of_the_first_one(tmp_path):
+    host = Host(tmp_path / "home", "oneshot", session="first")
+    host.add(ORDER)
+    for session, before in (("second", "first"), ("third", "second")):
+        host.start(session, "oneshot", parent=before)
+        host.add("[kanban] Task t_1 completed.", kind="internal_notification")
+        host.add("[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nPause for the upgrade.", kind="steer")
+        assert host.texts() == [ORDER]
+
+
+def test_a_one_shot_session_takes_no_order_from_the_chat_that_started_it(tmp_path):
+    host = Host(tmp_path / "home", session="lead")
+    host.add("What a person asked the lead")
+    host.start("lane", "oneshot", parent="lead")
+    host.add(f"{NOTICE}\nBuild finished.", kind="process_complete")
+    assert host.read() is None
+    host.start("other lane", "oneshot", parent="lead")
+    host.add(ORDER)
+    assert host.texts() == [ORDER]
+
+
+@pytest.mark.parametrize("source", ["kanban", "cron", "subagent", "tool", "webhook"])
 def test_a_chat_without_a_person_has_no_messages_to_keep(tmp_path, source):
     host = Host(tmp_path / source, source)
     host.add("Order for the worker")
