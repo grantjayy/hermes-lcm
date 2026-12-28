@@ -22,6 +22,7 @@ from urllib.parse import quote
 
 from .db_bootstrap import (
     ASSERTION_MIGRATION_STEP,
+    SHARED_BETWEEN_THREADS,
     configure_connection,
     ensure_assertion_tables,
     mark_migration_step_complete,
@@ -234,7 +235,7 @@ class AssertionStore:
                 uri,
                 uri=True,
                 timeout=5.0,
-                check_same_thread=False,
+                **SHARED_BETWEEN_THREADS,
                 isolation_level=None,
             )
             conn.execute("PRAGMA query_only=ON")
@@ -244,7 +245,7 @@ class AssertionStore:
             conn = sqlite3.connect(
                 str(self.db_path),
                 timeout=5.0,
-                check_same_thread=False,
+                **SHARED_BETWEEN_THREADS,
                 isolation_level=None,
             )
             refuse_schema_version_too_new(conn)

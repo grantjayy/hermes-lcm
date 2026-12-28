@@ -95,6 +95,12 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return False
 
 
+# For a connection that several threads use, as all chats of one gateway do (engine._SharedStorage).
+# With its statement cache, sqlite3 hands one statement object to two threads that run the same SQL
+# at the same time. One of them then reads the rows of the other, no rows, or gets SQLITE_MISUSE.
+SHARED_BETWEEN_THREADS = {"check_same_thread": False, "cached_statements": 0}
+
+
 def configure_connection(conn: sqlite3.Connection) -> None:
     """Configure SQLite connection for WAL durability and hygiene.
 
