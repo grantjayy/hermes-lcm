@@ -61,6 +61,7 @@ prompt, and its bytes get duplicated into every SQLite backup and WAL file.
 | Fresh-tail token cap | `LCM_FRESH_TAIL_MAX_TOKENS` caps the protected tail by tokens, not just message count | One giant recent tool result can no longer pin the whole budget; complete assistant/tool groups are always kept intact |
 | Kept user messages | `LCM_KEPT_USER_MESSAGES_MAX_TOKENS` keeps what people wrote word for word above the summaries, through every compaction | A condition inside a request or an approval stays exact instead of being paraphrased |
 | Threshold full sweep | At threshold, one synchronous bounded sweep drains chunked raw backlog before publishing a single new prefix | Long-idle sessions catch up in one pass instead of thrashing repeated compactions |
+| Summaries written ahead | `LCM_PREPARE_AHEAD_ENABLED` asks for the summaries of the next full sweep while the chat still works | The compaction itself hardly waits for the model, and nothing changes until it runs |
 
 Failure posture: externalization is fail-open (if a write fails, the provider
 still receives the original inline payload — nothing is dropped), and every
@@ -68,7 +69,8 @@ replaced payload keeps a lossless recovery path via its ref.
 
 Key switches: `LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED`,
 `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` (+ threshold vars),
-`LCM_FRESH_TAIL_MAX_TOKENS`, `LCM_THRESHOLD_FULL_SWEEP_ENABLED`.
+`LCM_FRESH_TAIL_MAX_TOKENS`, `LCM_THRESHOLD_FULL_SWEEP_ENABLED`,
+`LCM_PREPARE_AHEAD_ENABLED`.
 Full table: [Operator guide → Configuration](operator-guide.md#configuration).
 
 ## Family 2 — Temporal memory (rollups + `lcm_recent`)
