@@ -938,18 +938,32 @@ def test_where_early_summaries_stay_off(new_engine, model, settings, source):
     assert_nothing_lost(engine, messages, result)
 
 
-def test_a_chat_with_ignored_messages_gets_none(new_engine, model):
-    """Only a compaction knows how to leave such messages out of a request."""
-    engine = new_engine()
-    engine._compiled_ignore_message_patterns = [re.compile("^secret")]
+@pytest.mark.parametrize("gone", [False, True], ids=["patterns", "patterns-gone"])
+def test_a_database_with_message_patterns_gets_none(new_engine, model, gone):
+    """Only a compaction can leave a message out, and not every ignored message leaves a trace in its chat."""
+    engine = new_engine(ignore_message_patterns=["SECRET"], session="another-chat" if gone else SESSION)
+    if gone:
+        engine.shutdown()
+        engine = new_engine()
     messages = history(9)
     before_request(engine, messages, share=0.99)
     compress(engine, messages)
     assert model.requests and not model.asked(early=True)
 
 
-def test_what_was_ignored_once_stays_out_of_every_request(new_engine, model, monkeypatch):
-    """The pattern is gone after a restart. The reply to an ignored message must still not reach the model."""
+def test_message_patterns_count_when_lcm_cannot_note_them(new_engine, model, monkeypatch):
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(engine_module.MessageStore, "write_metadata_json", locked)
+        engine = new_engine(ignore_message_patterns=["SECRET"])
+    before_request(engine, history(9), share=0.99)
+    assert not model.requests
+
+
+def test_what_was_ignored_once_stays_out_of_every_request(new_engine, model, monkeypatch, tmp_path):
+    """The pattern is gone after an update. The reply to an ignored message must still not reach the model."""
     class Pattern:  # the package "regex" is optional
         def __init__(self, pattern):
             self.pattern, self._compiled = pattern, re.compile(pattern)
@@ -969,6 +983,8 @@ def test_what_was_ignored_once_stays_out_of_every_request(new_engine, model, mon
     ])
     assert "note-1" in text_of(chat)
     engine.shutdown()
+    with contextlib.closing(sqlite3.connect(tmp_path / "lcm.db")) as db, db:  # as an older version leaves it
+        assert db.execute("DELETE FROM metadata WHERE key = ?", (prepare_ahead._PATTERNS_USED_KEY,)).rowcount == 1
 
     engine = new_engine()
     chat += work(8) + history(9, start=9)

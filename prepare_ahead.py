@@ -48,6 +48,9 @@ _CONDENSATION_SAVES = 0.6
 # Nobody waits at a screen in these sessions. "a2a" holds the messages of another agent.
 _NOBODY_WAITS = _UNATTENDED_SOURCES | {"a2a"}
 
+# Stays in a database that has been used with message patterns.
+_PATTERNS_USED_KEY = "ignore_message_patterns_used"
+
 _POLL_SECONDS = 0.25
 _MAX_PLANS = 256
 
@@ -310,14 +313,24 @@ class PrepareAheadMixin:
             and not self._leaves_messages_out()
         )
 
+    def _note_message_patterns(self) -> None:
+        """Keep early summaries off in this database from now on. Every engine with patterns starts here."""
+        try:
+            self._store.write_metadata_json([_PATTERNS_USED_KEY], "true", skip_unchanged=True)
+        except Exception:
+            logger.warning("LCM could not note that this database is used with message patterns", exc_info=True)
+
     def _leaves_messages_out(self) -> bool:
         """Whether a summary of this chat may have to do without some messages. Only compress() knows which.
 
-        What a pattern has ignored stays out after the pattern is gone, and so do the replies to it.
+        What a pattern has ignored can stay out after the pattern is gone, and so can the replies to it.
+        Not every ignored message leaves a trace in its chat, so patterns count for the whole database.
         """
-        if self._compiled_ignore_message_patterns:
+        if self._config.ignore_message_patterns:
             return True
-        keys = [*self._ignored_placeholder_metadata_keys(), *self._ignored_dependent_reply_metadata_keys()]
+        # The traces are for a database that had patterns before LCM noted their use.
+        traces = [*self._ignored_placeholder_metadata_keys(), *self._ignored_dependent_reply_metadata_keys()]
+        keys = [_PATTERNS_USED_KEY, *traces]
         try:
             return any(self._store.read_metadata_json(key) for key in keys)
         except Exception:

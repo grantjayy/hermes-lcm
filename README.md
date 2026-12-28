@@ -599,8 +599,9 @@ suits it, because it makes these chunks larger.
   compaction and stored by the next one.
 - `/stop` during a compaction also ends the calls that it waits for.
 - It is for chats in which a person waits. Cron jobs, Kanban workers, subagents and
-  messages from other agents write their summaries when they need them, and so does a
-  chat in which `LCM_IGNORE_MESSAGE_PATTERNS` has ignored something.
+  messages from other agents write their summaries when they need them. So does every
+  chat in a database that has been used with `LCM_IGNORE_MESSAGE_PATTERNS`, also after
+  the patterns are gone.
 - It takes more summary calls. A new message from the user changes the focus of the
   summaries, so they are written again, and a chat that ends just below the threshold
   does not use them. The early calls have a circuit breaker of their own and a spend
