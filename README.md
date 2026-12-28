@@ -394,7 +394,7 @@ Most installs only need `plugins.enabled` and `context.engine: lcm`.
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable chunk-sized leaf compaction passes instead of compacting the whole non-tail raw backlog per pass |
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Upper bound for dynamic leaf chunk targets |
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `false` | At threshold, opt into one synchronous bounded sweep that drains chunked raw history before publishing one new active context |
-| `LCM_PREPARE_AHEAD_ENABLED` | `false` | Write the summaries of the next threshold full sweep while the chat still works, so that the sweep hardly has to wait for the model. Needs the full sweep. See [below](#write-the-summaries-ahead) |
+| `LCM_PREPARE_AHEAD_ENABLED` | `false` | Write the summaries of the next threshold full sweep while the chat still works, so that the sweep hardly has to wait for the model. Needs the full sweep, and stays off with large-output externalization or ignored message patterns. See [below](#write-the-summaries-ahead) |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Sweep-only summary-frontier target; `0` derives one sweep chunk |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `~/.hermes/hermes-lcm.db`. |
@@ -598,16 +598,16 @@ larger chunks need fewer summaries.
   - Summaries of summaries are written after a compaction and stored by the next one,
     on top of its 12 passes, unless the summaries have grown to three times their target.
 - `/stop` during a compaction also cancels the calls that it waits for.
-- It is for chats in which a person waits. Cron jobs, Kanban workers, subagents and
-  messages from other agents write their summaries when they need them.
-- There are no early requests while `LCM_IGNORE_MESSAGE_PATTERNS` is set, and later none
-  in a chat in which LCM has a record of what it ignored. After you remove a pattern, a
-  message without such a record can go to the summary model, early or at the compaction.
-- LCM moves some large texts into a file when it stores a message, and a summary then
-  gets a reference. Such a text is never sent early. Its chunk and those after it are
-  written during the compaction.
-- It takes more summary calls. A new message from the user changes the focus of the
-  summaries, so they are written again, and a chat that ends just below the threshold
+- It is for chats in which a person waits. Sessions of cron jobs, Kanban workers,
+  subagents and other agents get no early summaries.
+- There are none while `LCM_IGNORE_MESSAGE_PATTERNS` is set, and later none in a chat in
+  which LCM has a record of what it ignored. After you remove a pattern, a message
+  without such a record can go to the summary model, early or at the compaction.
+- There are none with `LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED=true` either. A summary
+  then gets a reference instead of a large text, and LCM only has the reference once it
+  has stored the message.
+- It takes more summary calls. A new message from the user usually changes the focus of
+  the summaries, so they are written again, and a chat that ends just below the threshold
   does not use them. The early calls have a circuit breaker of their own and a spend
   guard with twice the calls, so they do not count against those of a compaction. They
   share the limits of the provider, and a local model shares its time with them.

@@ -21,6 +21,11 @@ import hermes_lcm.tokens as tokens_module
 from hermes_lcm import message_patterns, tools as lcm_tools
 from hermes_lcm.config import LCMConfig, live_switch
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.ingest_protection import (
+    _QUARANTINED_ASSISTANT_MIN_CHARS,
+    assistant_output_quarantine_reason,
+    redact_sensitive_text,
+)
 from hermes_lcm.prepare_ahead import PreparedSummaries
 from hermes_lcm.tokens import count_messages_tokens
 
@@ -256,8 +261,11 @@ def test_a_message_that_the_host_takes_back_is_not_stored(new_engine, model):
 
 
 def test_a_request_is_the_same_early_and_in_the_sweep(new_engine, model):
-    early, plain = new_engine(session="early"), new_engine(session="plain", prepare_ahead_enabled=False)
+    early = new_engine(session="early", sensitive_patterns_enabled=True)
+    plain = new_engine(session="plain", sensitive_patterns_enabled=True, prepare_ahead_enabled=False)
     messages = history(9)
+    for index in (8, 32):  # one opens a chunk, and one is part of the focus
+        messages[index]["content"] = messages[index]["content"][:200] + ' password = "hunter2hunter2"'
     before_request(early, messages)
     finish(early)
     compress(early, messages)
@@ -265,7 +273,8 @@ def test_a_request_is_the_same_early_and_in_the_sweep(new_engine, model):
 
     prepared = [request for request in model.requests if request["early"]]
     live = [request for request in model.requests if not request["early"]]
-    assert len(prepared) == len(live) == 4
+    assert len(prepared) == len(live) == early._early_leaves_used == 4
+    assert "hunter2" not in repr(model.requests) and "sensitive redaction" in repr(prepared)
     for request in prepared:
         twin = next(other for other in live if other["names"] == request["names"])
         # An early request cannot know the row numbers, because its messages are not stored yet.
@@ -943,6 +952,7 @@ def test_a_prefix_far_above_its_target_is_condensed_at_once(new_engine, model):
 @pytest.mark.parametrize(("settings", "source"), [
     ({"prepare_ahead_enabled": False}, "desktop"),
     ({"threshold_full_sweep_enabled": False}, "desktop"),
+    ({"large_output_externalization_enabled": True}, "desktop"),  # a summary then gets references
     ({}, "kanban"),
     ({}, "cron"),
     ({}, "subagent"),
@@ -1023,50 +1033,30 @@ def test_what_was_ignored_once_stays_out_of_every_request(new_engine, model, mon
     assert not [request for request in model.requests if "note-1" in request["names"]]
 
 
-FILES = {"large_output_externalization_enabled": True, "large_output_externalization_threshold_chars": 1_000}
-STUBS = {"large_output_active_replay_stubbing_enabled": True, "large_output_active_replay_stub_threshold_tokens": 100}
-LONG = "note-7 " + "word " * 300
-
-
-@pytest.mark.parametrize(("settings", "replaced"), [
-    ({}, [{"role": "assistant", "content": "note-7 " + "again and again. " * 4_000}]),  # taken for broken output
-    (FILES, [{"role": "assistant", "content": LONG}]),
-    (FILES, [{"role": "user", "content": LONG}]),
-    ({**FILES, **STUBS}, [work(70)[0], {"role": "tool", "tool_call_id": "call-70", "content": LONG}]),
-], ids=["broken answer", "long answer", "long question", "long result"])
-def test_a_text_that_moves_into_a_file_is_not_sent_early(new_engine, model, settings, replaced):
-    """LCM moves it when it stores the message, and a summary gets a reference. The hook stores nothing."""
-    engine = new_engine(**settings)
-    messages = history(4) + replaced + history(5, start=4)
+@pytest.mark.parametrize("stored", [False, True], ids=["new", "stored"])
+@pytest.mark.parametrize("secret", ["", 'password = "' + "x" * 900 + '" '], ids=["plain", "with a secret"])
+def test_a_broken_answer_is_not_sent_early(new_engine, model, secret, stored):
+    """LCM moves such an answer into a file, and a summary gets a reference. It looks before it hides secrets."""
+    engine = new_engine(sensitive_patterns_enabled=bool(secret))
+    broken = ("note-7 " + secret + "again and again. " * 4_000)[:_QUARANTINED_ASSISTANT_MIN_CHARS]
+    messages = history(4) + [{"role": "assistant", "content": broken}] + history(5, start=4)
+    if secret:  # then it is too short to count as broken
+        assert not assistant_output_quarantine_reason(redact_sensitive_text(broken, engine._config))
+    if stored:  # as at the start of a turn
+        engine._ingest_messages(messages[:-2])
     before_request(engine, messages, share=0.99)
     finish(engine)
-    # Where the chunks after it end depends on the size of the reference.
-    assert sorted(found[0] for found in model.asked(early=True)) == ["ask-0", "ask-2"]
+    assert len(model.asked(early=True)) >= 4
 
-    compress(engine, messages)
-    assert engine._early_leaves_used >= 2
-    assert not [request for request in model.requests if "note-7" in request["text"]]
+    result = compress(engine, messages)
+    assert not [request for request in model.requests if "note-7" in request["text"] or "again" in request["text"]]
     assert [request for request in model.requests if "[Externalized" in request["text"]]
+    # The reference is only known once LCM has stored the answer.
+    assert (engine._early_leaves_used == len(leaves(engine))) == stored
     everything = engine._store.get_session_messages_after(SESSION, after_store_id=0, limit=1000)
     in_leaves = [store_id for node in leaves(engine) for store_id in node.source_ids]
     assert in_leaves == [row["store_id"] for row in everything][:len(in_leaves)]
-
-
-def test_a_focus_that_moves_into_a_file_is_not_sent_early(new_engine, model):
-    engine = new_engine(**FILES)
-    messages = history(8) + [{"role": "user", "content": LONG}, *work(8)]
-    before_request(engine, messages, share=0.99)
-    assert not model.requests
-
-    compress(engine, messages)
-    assert model.requests and not [request for request in model.requests if "note-7" in request["focus_topic"]]
-
-    # Three newer questions make up the focus.
-    model.requests.clear()
-    engine = new_engine(session="later", **FILES)
-    before_request(engine, history(8) + [{"role": "user", "content": LONG}] + history(3, start=8))
-    finish(engine)
-    assert model.asked(early=True)
+    assert len(in_leaves) + len([message for message in result if "Summary (d" not in str(message.get("content"))]) == len(messages)
 
 
 def test_attendance_belongs_to_a_session_of_one_profile(new_engine, model, tmp_path):
