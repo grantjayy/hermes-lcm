@@ -684,6 +684,24 @@ def test_a_background_compaction_uses_what_the_chat_prepared(new_engine, model):
     assert_nothing_lost(background, messages, result)
 
 
+def test_a_background_compaction_can_empty_the_plan_during_the_hook(new_engine, model, monkeypatch, caplog):
+    engine = new_engine()
+    messages = history(8)
+    before_request(engine, messages)
+    finish(engine)
+    real = engine._early_chunk
+
+    def found_and_gone(rest):
+        chunk = real(rest)
+        engine._early_plan().chunks = {}
+        return chunk
+
+    monkeypatch.setattr(engine, "_early_chunk", found_and_gone)
+    before_request(engine, messages)
+    assert len(model.requests) == 3
+    assert "could not start" not in caplog.text
+
+
 def test_a_sweep_does_not_ask_for_what_is_already_published(new_engine, model):
     """The turn still holds the raw messages that a background compaction has summarized meanwhile."""
     chat = new_engine()

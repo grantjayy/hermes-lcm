@@ -364,10 +364,11 @@ class PrepareAheadMixin:
                     break
                 plan.rest_closed = True
             identity = self._message_replay_identity(chunk[0])
-            if not known:
-                plan.chunks[identity] = (len(chunk), _characters(chunk), count_messages_tokens(chunk))
+            size = plan.chunks.get(identity) if known else None
+            if size is None:  # also when a compaction in the background has just emptied the plan
+                size = plan.chunks[identity] = (len(chunk), _characters(chunk), count_messages_tokens(chunk))
             focus_topic = self._derive_auto_focus_topic(messages[start:])
-            request = self._leaf_request(chunk, focus_topic, source_tokens=plan.chunks[identity][2])
+            request = self._leaf_request(chunk, focus_topic, source_tokens=size[2])
             key = request_key(request)
             if not sweeping or prepared.is_asked(key) or not all(map(prepared.is_ready, keys)):
                 prepared.start(key, chat, self._early_call(request), retry=sweeping)
