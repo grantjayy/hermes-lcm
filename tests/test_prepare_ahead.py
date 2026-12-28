@@ -14,12 +14,18 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+import hermes_lcm.compaction as compaction_module
 import hermes_lcm.engine as engine_module
 import hermes_lcm.prepare_ahead as prepare_ahead
 import hermes_lcm.tokens as tokens_module
 from hermes_lcm import message_patterns, tools as lcm_tools
-from hermes_lcm.config import LCMConfig
+from hermes_lcm.config import LCMConfig, live_switch
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.ingest_protection import (
+    _QUARANTINED_ASSISTANT_MIN_CHARS,
+    assistant_output_quarantine_reason,
+    redact_sensitive_text,
+)
 from hermes_lcm.prepare_ahead import PreparedSummaries
 from hermes_lcm.tokens import count_messages_tokens
 
@@ -255,8 +261,11 @@ def test_a_message_that_the_host_takes_back_is_not_stored(new_engine, model):
 
 
 def test_a_request_is_the_same_early_and_in_the_sweep(new_engine, model):
-    early, plain = new_engine(session="early"), new_engine(session="plain", prepare_ahead_enabled=False)
+    early = new_engine(session="early", sensitive_patterns_enabled=True)
+    plain = new_engine(session="plain", sensitive_patterns_enabled=True, prepare_ahead_enabled=False)
     messages = history(9)
+    for index in (8, 32):  # one opens a chunk, and one is part of the focus
+        messages[index]["content"] = messages[index]["content"][:200] + ' password = "hunter2hunter2"'
     before_request(early, messages)
     finish(early)
     compress(early, messages)
@@ -264,7 +273,8 @@ def test_a_request_is_the_same_early_and_in_the_sweep(new_engine, model):
 
     prepared = [request for request in model.requests if request["early"]]
     live = [request for request in model.requests if not request["early"]]
-    assert len(prepared) == len(live) == 4
+    assert len(prepared) == len(live) == early._early_leaves_used == 4
+    assert "hunter2" not in repr(model.requests) and "sensitive redaction" in repr(prepared)
     for request in prepared:
         twin = next(other for other in live if other["names"] == request["names"])
         # An early request cannot know the row numbers, because its messages are not stored yet.
@@ -942,6 +952,7 @@ def test_a_prefix_far_above_its_target_is_condensed_at_once(new_engine, model):
 @pytest.mark.parametrize(("settings", "source"), [
     ({"prepare_ahead_enabled": False}, "desktop"),
     ({"threshold_full_sweep_enabled": False}, "desktop"),
+    ({"large_output_externalization_enabled": True}, "desktop"),  # a summary then gets references
     ({}, "kanban"),
     ({}, "cron"),
     ({}, "subagent"),
@@ -959,10 +970,31 @@ def test_where_early_summaries_stay_off(new_engine, model, settings, source):
     assert_nothing_lost(engine, messages, result)
 
 
+def test_a_sweep_that_was_cut_short_leaves_its_summaries_to_the_next(new_engine, model, monkeypatch):
+    engine = new_engine()
+    messages = running(6)
+    model.held["ask-4"] = threading.Event()
+    before_request(engine, messages)
+    model.wait_for(3)
+
+    with monkeypatch.context() as short:
+        short.setattr(compaction_module, "_THRESHOLD_FULL_SWEEP_MAX_PASSES", 1)
+        chat = compress(engine, messages)
+    assert [found[0] for found in covered(engine)] == ["ask-0"]
+
+    model.held["ask-4"].set()  # this call has gone on
+    finish(engine)
+    result = compress(engine, chat)
+    assert [found[0] for found in covered(engine)][:3] == ["ask-0", "ask-2", "ask-4"]
+    for first in ("ask-0", "ask-2", "ask-4"):
+        assert sum(request["names"][:1] == [first] for request in model.requests) == 1
+    assert_nothing_lost(engine, messages, result)
+
+
 def test_a_chat_with_ignored_messages_gets_none(new_engine, model):
     """Only a compaction knows how to leave such messages out of a request."""
-    engine = new_engine()
-    engine._compiled_ignore_message_patterns = [re.compile("^secret")]
+    # LCM needs the package regex to use a pattern. One that it cannot use counts, too.
+    engine = new_engine(ignore_message_patterns=["^secret"])
     messages = history(9)
     before_request(engine, messages, share=0.99)
     compress(engine, messages)
@@ -999,6 +1031,49 @@ def test_what_was_ignored_once_stays_out_of_every_request(new_engine, model, mon
 
     assert len(leaves(engine)) > 6
     assert not [request for request in model.requests if "note-1" in request["names"]]
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["new", "stored"])
+@pytest.mark.parametrize("secret", ["", 'password = "' + "x" * 900 + '" '], ids=["plain", "with a secret"])
+def test_a_broken_answer_is_not_sent_early(new_engine, model, secret, stored):
+    """LCM moves such an answer into a file, and a summary gets a reference. It looks before it hides secrets."""
+    engine = new_engine(sensitive_patterns_enabled=bool(secret))
+    broken = ("note-7 " + secret + "again and again. " * 4_000)[:_QUARANTINED_ASSISTANT_MIN_CHARS]
+    messages = history(4) + [{"role": "assistant", "content": broken}] + history(5, start=4)
+    if secret:  # then it is too short to count as broken
+        assert not assistant_output_quarantine_reason(redact_sensitive_text(broken, engine._config))
+    if stored:  # as at the start of a turn
+        engine._ingest_messages(messages[:-2])
+    before_request(engine, messages, share=0.99)
+    finish(engine)
+    assert len(model.asked(early=True)) >= 4
+
+    result = compress(engine, messages)
+    assert not [request for request in model.requests if "note-7" in request["text"] or "again" in request["text"]]
+    assert [request for request in model.requests if "[Externalized" in request["text"]]
+    # The reference is only known once LCM has stored the answer.
+    assert (engine._early_leaves_used == len(leaves(engine))) == stored
+    everything = engine._store.get_session_messages_after(SESSION, after_store_id=0, limit=1000)
+    in_leaves = [store_id for node in leaves(engine) for store_id in node.source_ids]
+    assert in_leaves == [row["store_id"] for row in everything][:len(in_leaves)]
+    assert len(in_leaves) + len([message for message in result if "Summary (d" not in str(message.get("content"))]) == len(messages)
+
+
+def test_attendance_belongs_to_a_session_of_one_profile(new_engine, model, tmp_path):
+    """The host can bind an engine to another profile, and both can have a session of the same name."""
+    engine = new_engine()
+    before_request(engine, history(8))
+    model.wait_for(3)
+
+    other = tmp_path / "other"
+    other.mkdir()
+    with contextlib.closing(sqlite3.connect(other / "state.db")) as db, db:
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT)")
+        db.execute("INSERT INTO sessions VALUES (?, 'kanban')", (SESSION,))
+    engine.on_session_start(SESSION, platform="desktop", context_length=200_000, hermes_home=str(other))
+    engine.threshold_tokens = THRESHOLD
+    before_request(engine, history(8, start=20))
+    assert len(model.requests) == 3
 
 
 def test_a_session_that_the_host_does_not_know_gets_none(new_engine, model, tmp_path):
@@ -1044,6 +1119,23 @@ def test_the_switch_works_while_the_host_runs(tmp_path, monkeypatch):
         assert shown() is False
     finally:
         engine.shutdown()
+
+
+def test_a_profile_without_a_file_does_not_take_over_the_switch(tmp_path, monkeypatch):
+    """One gateway serves several profiles, and all of them get the configuration of the first."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "config.yaml").write_text("lcm:\n  prepare_ahead_enabled: true\n")
+    monkeypatch.setenv("HERMES_HOME", str(first))
+    monkeypatch.delenv("LCM_PREPARE_AHEAD_ENABLED", raising=False)
+    config = LCMConfig.from_env()
+
+    assert config.prepare_ahead_enabled is True
+    assert live_switch("prepare_ahead_enabled", config, str(first)) is True
+    assert live_switch("prepare_ahead_enabled", config, str(second)) is False
+    monkeypatch.setenv("LCM_PREPARE_AHEAD_ENABLED", "true")
+    assert live_switch("prepare_ahead_enabled", config, str(second)) is True
 
 
 def test_a_problem_in_the_hook_does_not_reach_the_host(new_engine, model, monkeypatch, caplog):

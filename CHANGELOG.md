@@ -19,10 +19,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   and that was often a background result that the host had sent with the role `user`.
   It is off by default.
 - `lcm.prepare_ahead_enabled` in `config.yaml`, or `LCM_PREPARE_AHEAD_ENABLED`, writes
-  the summaries of the next threshold full sweep while the chat still works. Only the
-  model calls move. The compaction still picks the chunks and stores the summaries at
-  the same point and in the same order, and it takes an early answer only for exactly
-  the same request. It is off by default and can be switched while the host runs.
+  the summaries of the next threshold full sweep while the chat still works. The
+  compaction still stores them in order, and it takes an early answer only for exactly
+  the same request. It is off by default and can be switched while the host runs. It
+  stays off with large-output externalization or ignored message patterns.
 
 ### Changed
 

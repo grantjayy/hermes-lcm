@@ -1057,7 +1057,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         )
         self._early_leaves_used = 0
         self._sweep_calls: set[str] = set()
-        self._attended_chat: tuple[str, bool] = ("", False)
+        self._attended_chat: tuple[Any, bool] = (None, False)
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
         self._last_threshold_full_sweep: dict[str, Any] = {

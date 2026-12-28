@@ -248,7 +248,7 @@ environment variables:
 | `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable chunk-sized leaf compaction passes instead of compacting the whole non-tail raw backlog per pass |
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Upper bound for dynamic leaf chunk targets |
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `false` | At threshold, opt into one synchronous bounded sweep that drains chunked raw history before publishing one new active context |
-| `LCM_PREPARE_AHEAD_ENABLED` | `false` | Write the summaries of the next threshold full sweep while the chat still works, so that the sweep hardly has to wait for the model. Needs the full sweep |
+| `LCM_PREPARE_AHEAD_ENABLED` | `false` | Write the summaries of the next threshold full sweep while the chat still works, so that the sweep hardly has to wait for the model. Needs the full sweep, and stays off with large-output externalization or ignored message patterns |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Sweep-only summary-frontier target; `0` derives one sweep chunk |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
 | `LCM_IGNORE_SESSION_PATTERNS` | empty | Comma-separated session globs excluded from LCM storage |
@@ -598,7 +598,7 @@ What the main knobs do:
   profile's `config.yaml`, also while the host runs) writes the summaries of the next
   full sweep from 90% of the threshold on, while the chat still works. Turn it on if
   people wait for minutes at each compaction. It takes more summary calls, up to
-  four at the same time. The README explains what moves and what stays.
+  four at the same time. The README explains what else differs.
 - A compaction first reuses the leaf summaries that another compaction of the same
   session already published for its oldest messages, and logs
   `LCM compaction reused`. It writes new summaries only for the rest. If the
