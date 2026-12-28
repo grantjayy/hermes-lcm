@@ -427,6 +427,9 @@ passes on only a cut preview of what it points to.
   A file that came with a message is named by its path, outside the words. If LCM
   cannot read the record, or no person writes in the chat (cron jobs, Kanban
   workers, subagents), it keeps only the newest request, as with `0`.
+- A one-shot session (source `oneshot`) can work for days on the one order that started
+  it. It keeps that order, and says that a later order or answer overrides it. If the
+  host had to reset the session, the order comes from the session before.
 - Ignore patterns and redaction get each message and each quoted reply in full,
   before anything is cut from it. While one of them is on, a direct reply has no
   quote: what it points to can be a part of a message, without the label that marks a

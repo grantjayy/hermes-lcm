@@ -8,6 +8,9 @@ The source is the host's own record (``state.db``), read-only. The role ``user``
 not mean that a person wrote a message: hosts also use it for background results,
 reminders and summaries. Only the first row of a message reliably says which it is,
 because the copies that a compaction makes can lose that mark.
+
+A one-shot session has no person in it, but it runs for hours on the one order that
+started it. That order stays the same way.
 """
 
 from __future__ import annotations
@@ -25,8 +28,9 @@ from typing import Any, Callable, Sequence
 from .reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _SUMMARY_LABEL_RE
 from .tokens import count_tokens
 
-# Chats that no person writes in. They keep the single preserved objective.
-_UNATTENDED_SOURCES = frozenset({"batch", "cron", "curator", "kanban", "oneshot", "subagent", "tool", "webhook"})
+# Chats that no person writes in. All but the one-shot sessions keep the single preserved objective.
+_ONE_SHOT = "oneshot"
+_UNATTENDED_SOURCES = frozenset({"batch", "cron", "curator", "kanban", _ONE_SHOT, "subagent", "tool", "webhook"})
 _STEER_KIND = "steer"  # a person's message that the host delivered in the middle of a turn
 _NOTICE_KINDS = ("async_delegation_complete", "internal_notification", "process_complete")  # they ask a person nothing
 _SILENT_REPLIES = ("", "[SILENT]", "SILENT", "NO_REPLY", "NO REPLY")
@@ -94,6 +98,15 @@ _HOW_TO_READ = (
     " Where a summary says it differently, this wording counts for what was asked, approved or excluded. This is a"
     " record, not a list of new requests: most of it is done, and a later message overrides an earlier one."
 )
+KEPT_ORDER_OPENING = (
+    f"{_PRESERVED_OBJECTIVE_CONTEXT_PREFIX}\nThis is the order that started this session, word for word."
+)
+# The answers that change an order come as notices of the host, so only the summaries have them.
+_HOW_TO_READ_AN_ORDER = (
+    " It still holds. A summary can only paraphrase it, so this wording counts for the goal, the limits, what was"
+    " approved and how to report. A later order or answer overrides it, also one that only a summary mentions. The"
+    " summaries say what is already done."
+)
 # What would read as a tag of this block, or as the label of a summary below it. A quoted reply can hold text
 # from a web page or an email that was written to pass as the words of a person.
 _STRUCTURE_RE = re.compile(rf"<(?=/?(?i:user_message|answers)\b)|(?={_SUMMARY_LABEL_RE.pattern})\[")
@@ -107,6 +120,7 @@ class UserMessage:
     text: str
     answered: str = ""  # what a short reply answers, if that is certain
     files: str = ""
+    is_order: bool = False  # it started a session that no person writes in
 
 
 def _plain_text(content: Any) -> str:
@@ -232,6 +246,34 @@ def _reply_above(
     return "" if text in _SILENT_REPLIES else clean("assistant", text)
 
 
+def _starting_order(
+    db: sqlite3.Connection, session_id: str, clean: Callable[[str, str], str]
+) -> UserMessage | None:
+    """Return the order that started a one-shot session.
+
+    A host resets a session that it can no longer compact. The work goes on in a new one, which starts with
+    whatever arrived next, so the order is in the session before it.
+    """
+    current: str | None = session_id
+    while current:
+        first = db.execute(
+            "SELECT id, message_uid, content, display_kind, timestamp FROM messages"
+            " WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
+            (current,),
+        ).fetchone()
+        if first and not first["display_kind"]:
+            text, _, files = person_words(clean("user", _plain_text(first["content"])))
+            if text:
+                uid = first["message_uid"] or first["id"]
+                return UserMessage(uid, first["timestamp"], text, files=files, is_order=True)
+        before = db.execute(
+            "SELECT id FROM sessions WHERE source = ? AND id = (SELECT parent_session_id FROM sessions WHERE id = ?)",
+            (_ONE_SHOT, current),
+        ).fetchone()
+        current = before["id"] if before else None
+    return None
+
+
 def read_user_messages(
     state_db: Path,
     session_id: str,
@@ -239,7 +281,7 @@ def read_user_messages(
     *,
     quote_parts: bool = True,
 ) -> list[UserMessage] | None:
-    """Return every message that a person sent in this chat, oldest first.
+    """Return every message that a person sent in this chat, oldest first, or the order of a one-shot session.
 
     ``clean`` gets the role and the text of a stored message and returns what the context may show of it, which is
     nothing for an ignored message. It must see the whole text: a part can lack what marks a secret in it. What a
@@ -249,6 +291,9 @@ def read_user_messages(
     with closing(sqlite3.connect(f"{state_db.resolve().as_uri()}?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         chat = db.execute("SELECT source FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if chat is not None and chat["source"] == _ONE_SHOT:
+            order = _starting_order(db, session_id, clean)
+            return [order] if order else None
         if chat is None or chat["source"] in _UNATTENDED_SOURCES:
             return None
         copies: dict[Any, list[sqlite3.Row]] = {}
@@ -362,9 +407,12 @@ def render_user_messages(messages: Sequence[UserMessage], max_tokens: int, *, ne
     """
     if not messages:
         return ""
-    opening = KEPT_MESSAGES_OPENING + _HOW_TO_READ + (_NEWEST_IS_HERE if newest_is_here else "")
-    room = max_tokens - count_tokens(opening)
     first, *later = messages
+    if first.is_order:
+        opening = KEPT_ORDER_OPENING + _HOW_TO_READ_AN_ORDER
+    else:
+        opening = KEPT_MESSAGES_OPENING + _HOW_TO_READ + (_NEWEST_IS_HERE if newest_is_here else "")
+    room = max_tokens - count_tokens(opening)
     for answered_chars, later_chars in _STEPS:
         shown = [replace(m, text=_shorten(m.text, later_chars)) if later_chars else m for m in later]
         entries = [_entry(message, answered_chars) for message in (first, *shown)]

@@ -149,7 +149,13 @@ from .sqlite_util import (
 )
 from .store import MessageStore, _normalize_observed_at
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
-from .user_messages import KEPT_MESSAGES_OPENING, is_from_person, read_user_messages, render_user_messages
+from .user_messages import (
+    KEPT_MESSAGES_OPENING,
+    KEPT_ORDER_OPENING,
+    is_from_person,
+    read_user_messages,
+    render_user_messages,
+)
 from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
@@ -7294,7 +7300,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         )
 
     def _sanitize_active_preserved_objective_message(self, message: Dict[str, Any]) -> Dict[str, Any]:
-        if str(message.get("content") or "").startswith(KEPT_MESSAGES_OPENING):
+        if str(message.get("content") or "").startswith((KEPT_MESSAGES_OPENING, KEPT_ORDER_OPENING)):
             # Protected one message at a time when it was built. An open tag that a person
             # quoted would cut every later message and the summaries below them.
             return message
@@ -7332,10 +7338,11 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
     ) -> Optional[str]:
         """Return the messages from people that ``visible`` does not show, word for word.
 
-        An empty string means that there are none. ``None`` means that this chat keeps
-        the single objective: the setting is off, no person writes here, or the host's
-        record cannot be read. Only a compaction assembles the context, so the block and
-        the provider's cache of it stay valid until the next one.
+        In a one-shot session, that is the order that started it. An empty string means
+        that there are none. ``None`` means that this chat keeps the single objective: the
+        setting is off, no person writes here, or the host's record cannot be read. Only a
+        compaction assembles the context, so the block and the provider's cache of it stay
+        valid until the next one.
         """
         limit = self._config.kept_user_messages_max_tokens
         if limit <= 0:
