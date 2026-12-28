@@ -730,6 +730,11 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
+def _shown_summary(node: SummaryNode) -> str:
+    """The text that assembly puts below the label of a summary."""
+    return f"{node.summary}\n[Expand for details: {node.expand_hint}]"
+
+
 class _SharedStorage:
     """Reference-counted SQLite helpers shared by one engine clone family."""
 
@@ -5313,6 +5318,35 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
             return False
         return bool(_SUMMARY_LABEL_RE.search(content))
 
+    def _message_joined_to_summaries(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Return the user message that the host has joined onto these summaries, if any.
+
+        The summaries have the role ``user``, and Hermes joins two user messages in a row.
+        What follows the last summary is then a message that no summary holds yet.
+        """
+        content = msg.get("content")
+        if msg.get("role") != "user" or not isinstance(content, str):
+            return None
+        for label in reversed(list(_SUMMARY_LABEL_RE.finditer(content))):
+            node = self._dag.get_node(int(label.group(1)))
+            if node is None:
+                continue
+            summary = "\n" + _shown_summary(node)
+            if not content.startswith(summary, label.end()):
+                continue  # The message itself can quote a label.
+            joined = content[label.end() + len(summary):]
+            if not joined.startswith("\n\n") or joined.startswith("\n\n---\n\n"):
+                return None
+            message = {"role": "user", "content": joined.removeprefix("\n\n")}
+            # With its own ids, the host does not take the message for a new one.
+            uid, *others = msg.get("_absorbed_message_uids") or [None]
+            if uid:
+                message["message_uid"] = uid
+            if others:
+                message["_absorbed_message_uids"] = others
+            return message
+        return None
+
     def _summaries_shown_in(self, messages: List[Dict[str, Any]]) -> set[int]:
         """Return the ids of the summaries that these messages show, and of those condensed into them."""
         shown = {
@@ -7637,8 +7671,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
                     }.get(d, f"Depth-{d}")
                     summary_parts.append(
                         f"[{depth_label} Summary (d{d}, node {node.node_id})]\n"
-                        f"{node.summary}\n"
-                        f"[Expand for details: {node.expand_hint}]"
+                        + _shown_summary(node)
                     )
                     if _save_assembly is not None:
                         nodes_by_part[summary_parts[-1]] = node
