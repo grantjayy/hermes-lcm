@@ -18,7 +18,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from .db_bootstrap import configure_connection, refuse_schema_version_too_new, run_versioned_migrations
+from .db_bootstrap import (
+    SHARED_BETWEEN_THREADS,
+    configure_connection,
+    refuse_schema_version_too_new,
+    run_versioned_migrations,
+)
 
 
 def _synchronized(method):
@@ -69,7 +74,7 @@ class LifecycleStateStore:
         self._conn = sqlite3.connect(
             str(self.db_path),
             timeout=30.0,
-            check_same_thread=False,
+            **SHARED_BETWEEN_THREADS,
             isolation_level=None,
         )
         refuse_schema_version_too_new(self._conn)

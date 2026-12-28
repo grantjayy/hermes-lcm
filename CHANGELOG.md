@@ -32,6 +32,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Chats of one gateway no longer read each other's rows. They share one SQLite connection, and
+  from Python 3.12 on its statement cache could hand one statement to two chats that ran the
+  same query at the same moment. One of them then got rows of the other chat, only some of its
+  own rows, or an error such as `SQLITE_MISUSE`. A chat that was loaded again after such a read
+  could store old messages a second time. The shared connections now run without that cache.
 - A user message right behind the summaries gets into the next summary. Hermes joins two
   user messages in a row, and the summaries have the role `user`. LCM took the joined
   text for old summaries and dropped all of it, so the message was in no summary. The

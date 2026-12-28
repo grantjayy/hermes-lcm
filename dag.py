@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .db_bootstrap import (
+    SHARED_BETWEEN_THREADS,
     ExternalContentFtsSpec,
     add_column_if_missing,
     configure_connection,
@@ -184,7 +185,7 @@ class SummaryDAG:
         return self._conn
 
     def _init_db(self):
-        self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, **SHARED_BETWEEN_THREADS)
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)
         self._conn.executescript("""
