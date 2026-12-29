@@ -503,7 +503,10 @@ def _build_l1_prompt(
     moved out of the text: the source-boundary sentence points at the JSON
     ``sources`` envelope instead of a ``SOURCE MATERIAL`` fence, and the focus
     topic and custom instructions are referenced in ``request`` rather than
-    inlined. Every other sentence is the benchmarked wording.
+    inlined. The coverage sentence before the token limit came with the
+    2026-12-29 benchmark (28 production inputs): without it, models lost most of
+    their points by leaving material out while far under the limit. Every other
+    sentence is the benchmarked wording.
     """
     depth_guidance = {
         0: "Preserve decisions, rationale, constraints, active tasks, file paths, commands, and specific values.",
@@ -566,7 +569,7 @@ Write concise Markdown. Use only sections that contain material information:
 - `## Historical or Superseded Context`
 - `## Open Items`
 
-Prefer specific bullets over narrative. Remove repetition and conversational filler. Stay within about {int(token_budget)} tokens.
+Prefer specific bullets over narrative. Remove repetition and conversational filler. Coverage matters more than brevity: leave out nothing that the preservation list above asks for, and use the token allowance when the source holds that much state. Stay within about {int(token_budget)} tokens.
 
 Before finalizing, audit coverage against the source ending. Check every unresolved explicit user request, including short additions to an approved scope, every approval or safety boundary, required-but-unread input, current blocker, pending external action, and exact state-bearing value. Represent each material item or state why it is superseded. Compare every preserved exact string back to the source character-for-character. Correct any value whose provenance changed between requested and observed state.
 
