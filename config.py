@@ -213,6 +213,7 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
     "expansion_reasoning_effort",
     "threshold_full_sweep_enabled",
     "prepare_ahead_enabled",
+    "prepare_ahead_one_shot_enabled",
     "kept_user_messages_max_tokens",
 }
 
@@ -390,6 +391,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("prepare_ahead_enabled", "LCM_PREPARE_AHEAD_ENABLED", bool),
+    _EnvFieldSpec("prepare_ahead_one_shot_enabled", "LCM_PREPARE_AHEAD_ONE_SHOT_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
@@ -560,6 +562,8 @@ class LCMConfig:
     # Write the summaries of the next threshold sweep while the chat still works.
     # Read it with live_switch(): it can change while the host runs.
     prepare_ahead_enabled: bool = False
+    # The same in one-shot sessions, where nobody waits. Read it with live_switch(), too.
+    prepare_ahead_one_shot_enabled: bool = False
     # Target frontier-summary size after a sweep (0 = derive one leaf budget).
     summary_prefix_target_tokens: int = 0
 
@@ -954,6 +958,7 @@ class LCMConfig:
         for name, is_valid, expected in (
             ("threshold_full_sweep_enabled", lambda v: isinstance(v, bool), "true or false"),
             ("prepare_ahead_enabled", lambda v: isinstance(v, bool), "true or false"),
+            ("prepare_ahead_one_shot_enabled", lambda v: isinstance(v, bool), "true or false"),
             ("kept_user_messages_max_tokens", lambda v: type(v) is int and v >= 0, "a whole number from 0"),
         ):
             value = lcm_yaml.get(name) if isinstance(lcm_yaml, dict) else None
