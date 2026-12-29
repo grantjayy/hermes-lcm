@@ -395,6 +395,7 @@ Most installs only need `plugins.enabled` and `context.engine: lcm`.
 | `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Upper bound for dynamic leaf chunk targets |
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `false` | At threshold, opt into one synchronous bounded sweep that drains chunked raw history before publishing one new active context |
 | `LCM_PREPARE_AHEAD_ENABLED` | `false` | Write the summaries of the next threshold full sweep while the chat still works, so that the sweep hardly has to wait for the model. Needs the full sweep, and stays off with large-output externalization or ignored message patterns. See [below](#write-the-summaries-ahead) |
+| `LCM_PREPARE_AHEAD_ONE_SHOT_ENABLED` | `false` | Do the same in one-shot sessions (`hermes chat -q`), which get no early summaries otherwise. Needs `LCM_PREPARE_AHEAD_ENABLED` |
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Sweep-only summary-frontier target; `0` derives one sweep chunk |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `2` | DAG depth retained after manual `/new` (`-1` all, `0` none) |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `~/.hermes/hermes-lcm.db`. |
@@ -603,6 +604,12 @@ larger chunks need fewer summaries.
 - `/stop` during a compaction also cancels the calls that it waits for.
 - It is for chats in which a person waits. Sessions of cron jobs, Kanban workers,
   subagents and other agents get no early summaries.
+- One-shot sessions (`hermes chat -q`) get none either, unless
+  `LCM_PREPARE_AHEAD_ONE_SHOT_ENABLED=true` or `lcm.prepare_ahead_one_shot_enabled: true`
+  is set, too. It is for sessions that stay open to lead other work. Each finished job
+  wakes them with a notice. With this switch, only what a person wrote is the focus of
+  their summaries. Otherwise each notice would change the focus, and the early summaries
+  would be written again.
 - There are none while `LCM_IGNORE_MESSAGE_PATTERNS` is set, and later none in a chat in
   which LCM has a record of what it ignored. After you remove a pattern, a message
   without such a record can go to the summary model, early or at the compaction.

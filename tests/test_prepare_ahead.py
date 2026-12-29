@@ -946,11 +946,75 @@ def test_a_prefix_far_above_its_target_is_condensed_at_once(new_engine, model):
     assert engine._dag.get_session_nodes(SESSION, depth=1)
 
 
+# -- one-shot sessions -------------------------------------------------------
+
+
+def wake(index):
+    """A finished job wakes the session with a notice of the host, and the session answers it."""
+    kind = ("internal_notification", "process_complete", "async_delegation_complete")[index % 3]
+    return [
+        {"role": "user", "content": f"[kanban] Task note-{index} completed. " + "word " * 20, "display_kind": kind},
+        {"role": "assistant", "content": f"answer-{index} " + "word " * 40},
+    ]
+
+
+def test_a_wake_leaves_the_early_summaries_of_a_one_shot_session_as_they_are(new_engine, model):
+    engine = new_engine(source="oneshot", prepare_ahead_one_shot_enabled=True)
+    order, *rest = history(1)
+    messages = [order, *rest, *(message for index in range(1, 20) for message in wake(index) + work(index))]
+    before_request(engine, messages)
+    finish(engine)
+    asked = len(model.requests)
+    assert asked > 2
+
+    for index in range(20, 24):
+        messages += wake(index)
+        before_request(engine, messages, share=0.95)
+    before_request(engine, messages, share=0.98)
+    finish(engine)
+    result = compress(engine, messages)
+
+    # Each summary was asked for once, and the sweep had to write none.
+    assert not model.asked(early=False)
+    assert len(leaves(engine)) == engine._early_leaves_used == len(model.requests) > asked
+    assert_nothing_lost(engine, messages, result)
+    # The order that started the session is a focus for as long as the messages still hold it.
+    assert sum("ask-0" in request["focus_topic"] for request in model.requests) == 1
+    assert not any("note-" in request["focus_topic"] for request in model.requests)
+
+
+def test_what_a_person_writes_in_a_one_shot_session_is_its_focus(new_engine, model):
+    engine = new_engine(source="oneshot", prepare_ahead_one_shot_enabled=True)
+    messages = [message for index in range(12) for message in wake(index) + work(index)]
+    messages += turn(50) + wake(51) + work(52)
+    before_request(engine, messages, share=0.98)
+    finish(engine)
+
+    assert model.requests and all("ask-50" in request["focus_topic"] for request in model.requests)
+    compress(engine, messages)
+    assert not model.asked(early=False)
+
+
+@pytest.mark.parametrize(("settings", "source"), [
+    ({"prepare_ahead_enabled": False, "prepare_ahead_one_shot_enabled": True}, "oneshot"),
+    ({}, "oneshot"),
+    ({"prepare_ahead_one_shot_enabled": True}, "desktop"),
+])
+def test_elsewhere_the_newest_messages_stay_the_focus(new_engine, model, settings, source):
+    engine = new_engine(source=source, **settings)
+    messages = [message for index in range(12) for message in wake(index) + work(index)]
+    compress(engine, messages)
+
+    assert model.requests and all("note-11" in request["focus_topic"] for request in model.requests)
+
+
 # -- when it applies ----------------------------------------------------------
 
 
 @pytest.mark.parametrize(("settings", "source"), [
     ({"prepare_ahead_enabled": False}, "desktop"),
+    ({"prepare_ahead_enabled": False, "prepare_ahead_one_shot_enabled": True}, "oneshot"),
+    ({"prepare_ahead_one_shot_enabled": True}, "kanban"),
     ({"threshold_full_sweep_enabled": False}, "desktop"),
     ({"large_output_externalization_enabled": True}, "desktop"),  # a summary then gets references
     ({}, "kanban"),

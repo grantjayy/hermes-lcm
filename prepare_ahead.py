@@ -30,7 +30,7 @@ from .dag import SummaryNode
 from .escalation import _normalized_focus_topic
 from .ingest_protection import quarantine_suspicious_assistant_messages
 from .tokens import count_messages_tokens
-from .user_messages import _UNATTENDED_SOURCES
+from .user_messages import _ONE_SHOT, _UNATTENDED_SOURCES
 
 logger = logging.getLogger(__name__)
 
@@ -307,7 +307,7 @@ class PrepareAheadMixin:
             and self._config.threshold_full_sweep_enabled
             and self._session_id
             and not self._bypasses_lcm_context_management()
-            and self._is_attended_chat()
+            and (self._is_attended_chat() or self._is_prepared_one_shot())
             and not self._holds_text_back()
         )
 
@@ -342,21 +342,31 @@ class PrepareAheadMixin:
             logger.debug("LCM cannot tell what was ignored in session %s", self._session_id, exc_info=True)
             return True
 
-    def _is_attended_chat(self) -> bool:
-        """Whether a person waits in this session. An unattended run loses nothing by waiting itself."""
+    def _chat_source(self) -> Optional[str]:
+        """Where this session comes from, or None while the host does not know it."""
         chat = (self._hermes_home, self._session_id)
-        known, attended = self._attended_chat
+        known, source = self._source_of_chat
         if known != chat:
             try:
                 source = _session_source(self._state_db_path(), self._session_id)
             except Exception:
                 logger.debug("LCM cannot tell where session %s comes from", self._session_id, exc_info=True)
                 source = None
-            if source is None:
-                return False
-            attended = source not in _NOBODY_WAITS
-            self._attended_chat = (chat, attended)
-        return attended
+            if source is not None:
+                self._source_of_chat = (chat, source)
+        return source
+
+    def _is_attended_chat(self) -> bool:
+        """Whether a person waits in this session. An unattended run loses nothing by waiting itself."""
+        source = self._chat_source()
+        return source is not None and source not in _NOBODY_WAITS
+
+    def _is_prepared_one_shot(self) -> bool:
+        """Whether this is a one-shot session and the switches give those early summaries, too."""
+        return self._chat_source() == _ONE_SHOT and all(
+            live_switch(name, self._config, self._hermes_home)
+            for name in ("prepare_ahead_enabled", "prepare_ahead_one_shot_enabled")
+        )
 
     def _early_chat(self) -> str:
         return self._conversation_id or self._session_id

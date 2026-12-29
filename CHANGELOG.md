@@ -23,6 +23,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   compaction still stores them in order, and it takes an early answer only for exactly
   the same request. It is off by default and can be switched while the host runs. It
   stays off with large-output externalization or ignored message patterns.
+- `lcm.prepare_ahead_one_shot_enabled` in `config.yaml`, or
+  `LCM_PREPARE_AHEAD_ONE_SHOT_ENABLED`, also writes the summaries ahead in one-shot
+  sessions. There, only what a person wrote is then the focus of a summary, because a
+  notice about each finished job would make the early summaries worthless. It is off by
+  default and needs `lcm.prepare_ahead_enabled`.
 
 ### Changed
 

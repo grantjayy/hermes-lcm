@@ -1063,7 +1063,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         )
         self._early_leaves_used = 0
         self._sweep_calls: set[str] = set()
-        self._attended_chat: tuple[Any, bool] = (None, False)
+        self._source_of_chat: tuple[Any, Optional[str]] = (None, None)
         self._last_overflow_recovery_failed = False
         self._last_condensation_suppressed_reason = ""
         self._last_threshold_full_sweep: dict[str, Any] = {
@@ -7957,10 +7957,13 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         Mirrors Hermes upstream ``ContextCompressor._derive_auto_focus_topic``
         from ``fix/compression-auto-focus-topic``.
         """
+        # Each finished job wakes a one-shot session with a notice of the host. As a focus, every new
+        # notice would make the early summaries worthless. What a person writes there still counts.
+        only_people = self._is_prepared_one_shot()
         candidates: list[str] = []
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
-            if msg.get("role") != "user":
+            if msg.get("role") != "user" or (only_people and not is_from_person(msg)):
                 continue
             content = msg.get("content")
             # Skip context compaction summaries — they are synthetic, not
