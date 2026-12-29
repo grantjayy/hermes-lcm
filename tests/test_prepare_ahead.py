@@ -4,6 +4,7 @@ The model calls run on other threads. So each test names a request by its text, 
 of the calls.
 """
 import contextlib
+import contextvars
 import json
 import re
 import sqlite3
@@ -720,6 +721,30 @@ def test_a_host_without_a_cancel_event_gets_early_summaries_too(host):
     prepared.start("key", "chat", lambda: ("summary", 1))
     assert prepared._calls["key"].done.wait(WAIT)
     assert prepared.take("key") == ("summary", 1)
+
+
+def test_an_early_summary_stays_out_of_the_telemetry_of_the_running_turn(monkeypatch):
+    unmanaged = contextvars.ContextVar("unmanaged", default=False)
+
+    @contextlib.contextmanager
+    def managed_callback_guard():
+        token = unmanaged.set(True)
+        try:
+            yield
+        finally:
+            unmanaged.reset(token)
+
+    relay_runtime = ModuleType("agent.relay_runtime")
+    relay_runtime.managed_callback_guard = managed_callback_guard
+    monkeypatch.setitem(sys.modules, "agent.relay_runtime", relay_runtime)
+    seen = []
+    prepared = PreparedSummaries()
+
+    prepared.start("key", "chat", lambda: seen.append(unmanaged.get()) or ("summary", 1))
+
+    assert prepared._calls["key"].done.wait(WAIT)
+    assert seen == [True]
+    assert not unmanaged.get()  # the turn itself keeps its telemetry
 
 
 def test_a_call_without_a_slot_is_left_to_the_sweep():

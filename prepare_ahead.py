@@ -112,6 +112,12 @@ def _observed(call: _Call) -> Iterator[None]:
         from agent.local_prompt_progress import prompt_reading_hook
 
         hooks.append(prompt_reading_hook(call.read_prompt))
+    # The copied context also names the running turn, whose telemetry scopes must close last-in, first-out.
+    # A call beside the turn would open its own scopes between them, and none of those could close in order.
+    with contextlib.suppress(ImportError):
+        from agent.relay_runtime import managed_callback_guard
+
+        hooks.append(managed_callback_guard())
     with contextlib.ExitStack() as scope:
         for hook in hooks:
             scope.enter_context(hook)
