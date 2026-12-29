@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -720,6 +720,25 @@ class MessageStore:
 
     # -- Read operations ----------------------------------------------------
 
+    def _read_apart(self, sql: str, params: tuple = ()) -> List[tuple]:
+        """Run one read on a connection of its own, so that it cannot break a save.
+
+        SQLite refuses a write at once, without the busy timeout, when a read is
+        open on the same connection and another connection has committed since
+        that read began. A read that takes ``_write_lock`` avoids this, but a
+        session end that finds the lock taken skips its last save. Rows of an
+        uncommitted transaction on the shared connection are not visible here.
+        """
+        conn = self._conn
+        if conn is None:
+            raise sqlite3.ProgrammingError("the message store is closed")
+        if self._is_memory_database:
+            # A :memory: database is private to one connection. No lock, see above.
+            return conn.execute(sql, params).fetchall()
+        uri = f"{Path(self._telemetry_db_path).as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as reader:
+            return reader.execute(sql, params).fetchall()
+
     def get(self, store_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve a single message by store_id."""
         row = self._conn.execute(
@@ -751,7 +770,7 @@ class MessageStore:
         coverage.  Callers must treat ``truncated`` as an honest fallback.
         """
         bounded_limit = min(4096, max(1, int(limit)))
-        rows = self._conn.execute(
+        rows = self._read_apart(
             f"""
             WITH snapshot AS (
                 SELECT {_MESSAGE_SELECT_COLUMNS},
@@ -766,7 +785,7 @@ class MessageStore:
             LIMIT ?
             """,
             (bounded_limit,),
-        ).fetchall()
+        )
         if not rows:
             return {
                 "rows": [],
@@ -899,20 +918,20 @@ class MessageStore:
         """Load one bounded ordered window around an exact message anchor."""
         before = min(12, max(0, int(before)))
         after = min(12, max(0, int(after)))
-        prior = self._conn.execute(
+        prior = self._read_apart(
             f"""SELECT {_MESSAGE_SELECT_COLUMNS}
                 FROM messages
                 WHERE session_id = ? AND store_id < ?
                 ORDER BY store_id DESC LIMIT ?""",
             (session_id, anchor_store_id, before),
-        ).fetchall()
-        following = self._conn.execute(
+        )
+        following = self._read_apart(
             f"""SELECT {_MESSAGE_SELECT_COLUMNS}
                 FROM messages
                 WHERE session_id = ? AND store_id >= ?
                 ORDER BY store_id LIMIT ?""",
             (session_id, anchor_store_id, after + 1),
-        ).fetchall()
+        )
         rows = list(reversed(prior)) + list(following)
         return [self._row_to_dict(row) for row in rows]
 
@@ -970,12 +989,12 @@ class MessageStore:
             batch_size = 1
         after = 0
         while True:
-            rows = self._conn.execute(
+            rows = self._read_apart(
                 "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, observed_at "
                 "FROM messages WHERE session_id = ? AND store_id > ? "
                 "ORDER BY store_id LIMIT ?",
                 (session_id, after, batch_size),
-            ).fetchall()
+            )
             if not rows:
                 return
             for store_id, row_session_id, role, content, tool_call_id, tool_calls, observed_at in rows:
