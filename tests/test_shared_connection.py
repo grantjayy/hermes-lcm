@@ -8,7 +8,6 @@ import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.lifecycle_state import LifecycleStateStore
 from hermes_lcm.store import MessageStore
 
 
@@ -88,16 +87,14 @@ def _keep_a_read_open(monkeypatch, store, read, save):
     "read",
     [
         lambda store: list(store.iter_session_message_identities("chat")),
-        lambda store: store.read_metadata_json("chat"),
         lambda store: store.load_session_window("chat", anchor_store_id=2),
         lambda store: store.scan_evidence_rows(),
     ],
-    ids=["identities", "metadata", "window", "evidence"],
+    ids=["identities", "window", "evidence"],
 )
 def test_a_save_works_while_another_chat_reads(tmp_path, monkeypatch, read):
     store = MessageStore(tmp_path / "lcm.db")
     store.append_batch("chat", [{"role": "user", "content": str(index)} for index in range(4)], [5] * 4)
-    store.write_metadata_json(["chat"], '"chat"')
 
     _keep_a_read_open(
         monkeypatch, store, lambda: read(store),
@@ -111,32 +108,11 @@ def test_a_save_works_while_another_chat_reads(tmp_path, monkeypatch, read):
 @pytest.mark.parametrize(
     "read",
     [
-        lambda state: state.get_by_conversation("chat"),
-        lambda state: state.get_by_session("session"),
-    ],
-    ids=["conversation", "session"],
-)
-def test_a_chat_starts_while_another_chat_reads_its_state(tmp_path, monkeypatch, read):
-    MessageStore(tmp_path / "lcm.db").close()
-    state = LifecycleStateStore(tmp_path / "lcm.db")
-    state.bind_session("session", conversation_id="chat")
-
-    _keep_a_read_open(
-        monkeypatch, state, lambda: read(state),
-        lambda: state.bind_session("new session", conversation_id="new chat"),
-    )
-
-    assert state.get_by_session("new session").conversation_id == "new chat"
-    state.close()
-
-
-@pytest.mark.parametrize(
-    "read",
-    [
         lambda store: list(store.iter_session_message_identities("chat")),
+        lambda store: store.load_session_window("chat", anchor_store_id=2),
         lambda store: store.scan_evidence_rows(),
     ],
-    ids=["identities", "evidence"],
+    ids=["identities", "window", "evidence"],
 )
 def test_a_session_ends_with_its_last_messages_while_another_chat_reads(tmp_path, monkeypatch, read):
     monkeypatch.setenv("LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS", "-1")

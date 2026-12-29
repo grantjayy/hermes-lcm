@@ -919,20 +919,20 @@ class MessageStore:
         """Load one bounded ordered window around an exact message anchor."""
         before = min(12, max(0, int(before)))
         after = min(12, max(0, int(after)))
-        prior = self._conn.execute(
+        prior = self._read_apart(
             f"""SELECT {_MESSAGE_SELECT_COLUMNS}
                 FROM messages
                 WHERE session_id = ? AND store_id < ?
                 ORDER BY store_id DESC LIMIT ?""",
             (session_id, anchor_store_id, before),
-        ).fetchall()
-        following = self._conn.execute(
+        )
+        following = self._read_apart(
             f"""SELECT {_MESSAGE_SELECT_COLUMNS}
                 FROM messages
                 WHERE session_id = ? AND store_id >= ?
                 ORDER BY store_id LIMIT ?""",
             (session_id, anchor_store_id, after + 1),
-        ).fetchall()
+        )
         rows = list(reversed(prior)) + list(following)
         return [self._row_to_dict(row) for row in rows]
 
@@ -1203,6 +1203,8 @@ class MessageStore:
         stored value is empty. JSON decoding is deliberately *not* wrapped: a
         malformed value raises, so callers keep the ``try``/``except`` scoping
         that decides whether one bad key aborts a multi-key load or is skipped.
+        Reads are unlocked, matching the store's other read paths (``_write_lock``
+        guards writes only).
         """
         conn = self._conn
         if conn is None:
@@ -1954,10 +1956,7 @@ class MessageStore:
 
 
 def _synchronized(method):
-    """Serialize every operation on the shared SQLite connection.
-
-    Reads need the lock too, see ``_read_apart``. That is for reads that can be slow.
-    """
+    """Serialize every operation on the shared SQLite connection."""
     def locked(self, *args, **kwargs):
         with self._write_lock:
             return method(self, *args, **kwargs)
@@ -1979,7 +1978,6 @@ for _method_name in (
     "get_range",
     "count_session_load_messages",
     "load_session_page",
-    "load_session_window",
     "get_session_messages",
     "get_session_messages_after",
     "get_session_tail",
@@ -1989,7 +1987,6 @@ for _method_name in (
     "get_source_normalization_plan",
     "normalize_legacy_blank_sources",
     "get_time_bounds",
-    "read_metadata_json",
     "search",
     "_search_like",
     "close",

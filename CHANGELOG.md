@@ -37,13 +37,13 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
-- A save no longer fails while another chat of the same gateway reads its history. SQLite
-  refuses a save at once with `database is locked` (`SQLITE_BUSY_SNAPSHOT`) when a read is
-  open on the same connection and another connection has committed since it began. The
-  messages were then stored late, sometimes together with a second copy of old ones. The
-  reads that can be slow, first of all the comparison with the stored history at the start
-  of a turn or a compaction, now have a connection of their own. The short ones take the
-  lock that saves take.
+- A save no longer fails while another chat of the same gateway compares its history with
+  the stored messages. SQLite refuses a save at once with `database is locked`
+  (`SQLITE_BUSY_SNAPSHOT`) when a read is open on the same connection and another
+  connection has committed since it began. The messages were then stored late, sometimes
+  together with a second copy of old ones. This comparison, which runs at the start of a
+  turn or a compaction, and two reads of the evidence tools now have a connection of
+  their own.
 - Early summaries no longer open telemetry scopes inside the running turn. They run beside
   it, so these scopes could not close in order, and a long turn ended with the warning
   `scope handle is not at the top of the stack`. Hermes telemetry now leaves these calls out.
