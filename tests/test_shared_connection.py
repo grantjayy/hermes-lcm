@@ -73,9 +73,10 @@ def _keep_a_read_open(monkeypatch, store, read, save):
     reader.start()
     try:
         assert first_row.wait(5)
-        with closing(connect(store.db_path)) as other:
-            other.execute("INSERT INTO metadata(key, value) VALUES('other', '1')")
-            other.commit()
+        if str(store.db_path) != ":memory:":
+            with closing(connect(store.db_path)) as other:
+                other.execute("INSERT INTO metadata(key, value) VALUES('other', '1')")
+                other.commit()
         save()
     finally:
         saved.set()
@@ -105,6 +106,7 @@ def test_a_save_works_while_another_chat_reads(tmp_path, monkeypatch, read):
     store.close()
 
 
+@pytest.mark.parametrize("database", ["lcm.db", ":memory:"])
 @pytest.mark.parametrize(
     "read",
     [
@@ -114,9 +116,10 @@ def test_a_save_works_while_another_chat_reads(tmp_path, monkeypatch, read):
     ],
     ids=["identities", "window", "evidence"],
 )
-def test_a_session_ends_with_its_last_messages_while_another_chat_reads(tmp_path, monkeypatch, read):
+def test_a_session_ends_with_its_last_messages_while_another_chat_reads(tmp_path, monkeypatch, read, database):
     monkeypatch.setenv("LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS", "-1")
-    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    path = database if database == ":memory:" else str(tmp_path / database)
+    engine = LCMEngine(config=LCMConfig(database_path=path), hermes_home=str(tmp_path))
     engine._store.append_batch("chat", [{"role": "user", "content": str(index)} for index in range(4)], [5] * 4)
     engine.on_session_start("ending", platform="discord", conversation_id="ending-chat")
 

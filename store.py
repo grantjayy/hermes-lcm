@@ -733,9 +733,8 @@ class MessageStore:
         if conn is None:
             raise sqlite3.ProgrammingError("the message store is closed")
         if self._is_memory_database:
-            # A :memory: database is private to one connection.
-            with self._write_lock:
-                return conn.execute(sql, params).fetchall()
+            # A :memory: database is private to one connection. No lock, see above.
+            return conn.execute(sql, params).fetchall()
         uri = f"{Path(self._telemetry_db_path).as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as reader:
             return reader.execute(sql, params).fetchall()
