@@ -812,6 +812,31 @@ def test_a_background_compaction_uses_what_the_chat_prepared(new_engine, model):
     assert_nothing_lost(background, messages, result)
 
 
+def test_a_turn_beside_a_background_compaction_leaves_it_its_calls(new_engine, model):
+    """The turn can start with a new message, which changes the focus."""
+    chat = new_engine()
+    background = new_engine(clone_of=chat)
+    messages = history(8)
+    model.held["ask-2"] = threading.Event()
+    results = []
+    compaction = threading.Thread(target=lambda: results.append(compress(background, messages)))
+    compaction.start()
+    model.wait_for(4)  # the sweep writes the first summary itself, and then it waits for the second
+
+    before_request(chat, messages + turn(8))
+    asked = len(model.requests)
+    model.held["ask-2"].set()
+    compaction.join(WAIT)
+
+    assert asked == 4
+    assert [found[0] for found in model.asked(early=False)] == ["ask-0"]
+    assert_nothing_lost(background, messages, results[0])
+
+    before_request(chat, messages + turn(8))  # after the compaction, the hook asks again
+    finish(chat)
+    assert len(model.requests) > 4
+
+
 def test_a_background_compaction_can_empty_the_plan_during_the_hook(new_engine, model, monkeypatch, caplog):
     engine = new_engine()
     messages = history(8)

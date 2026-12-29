@@ -37,6 +37,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A background compaction gets its early summaries also when a new message starts a turn
+  beside it. The message changes the focus of the summaries. The turn then stopped the calls
+  that the compaction was waiting for and asked for others, so the compaction wrote its
+  summaries one by one. The turn now asks for nothing while the compaction waits.
 - A save no longer fails while another chat of the same gateway compares its history with
   the stored messages. SQLite refuses a save at once with `database is locked`
   (`SQLITE_BUSY_SNAPSHOT`) when a read is open on the same connection and another

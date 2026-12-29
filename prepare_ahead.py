@@ -84,6 +84,8 @@ class _Plan:
     rest_closed: bool = False
     # Node ids, focus topic and key of each condensation.
     condensations: List[tuple[tuple[int, ...], Optional[str], str]] = field(default_factory=list)
+    # Keys of the calls that the last sweep asked for or took over.
+    sweep_calls: Collection[str] = ()
 
 
 def request_key(request: Dict[str, Any]) -> str:
@@ -231,6 +233,10 @@ class PreparedSummaries:
             call = self._calls.get(key)
             return call is not None and (call.answer is not None or not call.done.is_set())
 
+    def any_unfinished(self, keys: Collection[str]) -> bool:
+        with self._lock:
+            return any(key in self._calls and not self._calls[key].done.is_set() for key in keys)
+
     def take(self, key: str) -> Optional[Answer]:
         """Return the answer to exactly this request, or None when the caller has to ask the model.
 
@@ -301,6 +307,9 @@ class PrepareAheadMixin:
                 conversation_messages
                 and 0 < self.threshold_tokens * _START_AT <= self.last_prompt_tokens
                 and self._prepares_ahead()
+                # Hermes can compact the chat in the background during this turn. Calls with the focus of
+                # a new message would stop those that the compaction waits for.
+                and not self._storage.prepared.any_unfinished(self._early_plan().sweep_calls)
             ):
                 self._start_early_leaves(self._as_compress_reads_it(conversation_messages))
         except Exception:
@@ -440,7 +449,7 @@ class PrepareAheadMixin:
         wanted = {*keys, *(key for *_, key in plan.condensations)}
         prepared.cancel(chat, keep=wanted)
         if sweeping:
-            self._sweep_calls = wanted
+            self._sweep_calls = plan.sweep_calls = wanted
 
     def _stop_sweep_calls(self) -> None:
         """End what a stopped sweep asked for. Without this, only its wait would end."""
