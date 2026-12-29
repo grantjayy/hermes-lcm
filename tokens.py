@@ -486,7 +486,9 @@ def _content_tokens(content: Any, stored: bool = False) -> tuple[int, int]:
     return _content_tokens_uncached(content, stored)
 
 
-def count_message_tokens(msg: Dict[str, Any], *, stored: bool = False) -> int:
+def count_message_tokens(
+    msg: Dict[str, Any], *, stored: bool = False, image_tokens: int | None = None
+) -> int:
     """Estimate tokens for a single OpenAI-format message.
 
     Mirrors what the provider receives (hermes-agent
@@ -497,6 +499,7 @@ def count_message_tokens(msg: Dict[str, Any], *, stored: bool = False) -> int:
 
     Pass ``stored=True`` for rows read back from lcm.db, whose structured
     content was persisted as canonical JSON text and is decoded here.
+    ``image_tokens`` replaces the price that the host has learned for an image.
     """
     total = 4  # role + overhead
     images = 0
@@ -529,10 +532,27 @@ def count_message_tokens(msg: Dict[str, Any], *, stored: bool = False) -> int:
             total += count_tokens(fn.get("arguments", ""))
         total += 3  # per-call overhead
     if images:
-        total += images * media_part_token_cost()
+        total += images * (media_part_token_cost() if image_tokens is None else image_tokens)
     return total
 
 
 def count_messages_tokens(messages: List[Dict[str, Any]], *, stored: bool = False) -> int:
     """Estimate total tokens for a message list (``stored``: see count_message_tokens)."""
     return sum(count_message_tokens(m, stored=stored) for m in messages)
+
+
+def count_source_tokens(messages: List[Dict[str, Any]]) -> int:
+    """Size of the messages that a summary is written from.
+
+    LCM finds a finished summary again by this number, so it has to stay the same for
+    the same messages. The host's price for an image changes during a chat, and only
+    some copies of a message carry what the host sends along (``api_content``). So
+    this takes the default price, and only what a summary is written from.
+    """
+    return sum(
+        count_message_tokens(
+            {"content": m.get("content"), "tool_calls": m.get("tool_calls")},
+            image_tokens=DEFAULT_MEDIA_PART_TOKENS,
+        )
+        for m in messages
+    )

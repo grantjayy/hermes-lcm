@@ -37,6 +37,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A picture counts as many tokens as the host has learned that the provider charges for it, or
+  1,500. LCM counted the base64 data of a picture as text, so ten screenshots counted as
+  several hundred thousand tokens and the chat was compacted far below its threshold. Documents,
+  audio and video still count by their size. A finished summary is still found again after that
+  price has changed.
 - A background compaction gets its early summaries also when a new message starts a turn
   beside it. The message changes the focus of the summaries. The turn then stopped the calls
   that the compaction was waiting for and asked for others, so the compaction wrote its

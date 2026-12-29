@@ -26,7 +26,7 @@ from .dag import SummaryNode
 from .escalation import _L3_TRUNCATION_MARKER
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
-from .tokens import count_message_tokens, count_messages_tokens, count_tokens
+from .tokens import count_message_tokens, count_messages_tokens, count_source_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -438,7 +438,7 @@ class CompactionMixin:
         found: Optional[SummaryNode] = None
         tokens = 0
         for end, msg in enumerate(candidate_raw, start=1):
-            tokens += count_message_tokens(msg)
+            tokens += count_source_tokens([msg])
             if tokens > largest:
                 break
             same_size = leaves_by_tokens.get(tokens)
@@ -1019,7 +1019,7 @@ class CompactionMixin:
                 depth=0,
                 summary=summary_text,
                 token_count=summary_tokens,
-                source_token_count=source_tokens,
+                source_token_count=count_source_tokens(source_lookup_chunk),
                 source_ids=source_store_ids,
                 source_type="messages",
                 created_at=time.time(),

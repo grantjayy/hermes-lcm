@@ -29,7 +29,7 @@ from .config import live_switch
 from .dag import SummaryNode
 from .escalation import _normalized_focus_topic
 from .ingest_protection import quarantine_suspicious_assistant_messages
-from .tokens import count_messages_tokens
+from .tokens import count_messages_tokens, count_source_tokens
 from .user_messages import _ONE_SHOT, _UNATTENDED_SOURCES
 
 logger = logging.getLogger(__name__)
@@ -97,7 +97,7 @@ def request_key(request: Dict[str, Any]) -> str:
 
 
 def _characters(messages: List[Dict[str, Any]]) -> int:
-    """Size of some messages, to see before each request whether they changed. Counting tokens takes long for images."""
+    """Size of some messages, to see before each request whether they changed. Counting tokens takes longer."""
     return sum(len(str(message.get("content"))) + len(str(message.get("tool_calls"))) for message in messages)
 
 
@@ -436,7 +436,7 @@ class PrepareAheadMixin:
             identity = self._message_replay_identity(chunk[0])
             size = plan.chunks.get(identity) if known else None
             if size is None:  # also when a compaction in the background has just emptied the plan
-                size = plan.chunks[identity] = (len(chunk), _characters(chunk), count_messages_tokens(chunk))
+                size = plan.chunks[identity] = (len(chunk), _characters(chunk), count_source_tokens(chunk))
             focus_topic = self._derive_auto_focus_topic(messages[start:])
             request = self._leaf_request(chunk, focus_topic, source_tokens=size[2])
             key = request_key(request)
@@ -474,7 +474,7 @@ class PrepareAheadMixin:
         the chat would then be nearly full again.
 
         ``prompt_tokens``, the size before the sweep, comes from the provider. LCM's own counts are
-        often lower, and far higher with images. So only the ratio of two of them is used.
+        often lower. So only the ratio of two of them is used.
         """
         # The host can join a user message onto the summaries before it. The next sweep would then drop
         # it together with them. And a tool result does not stay in a chat without its call.
