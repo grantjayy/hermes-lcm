@@ -52,6 +52,7 @@
         "agent.context_compressor",
         "agent.local_prompt_progress.current_prompt_reading_hook",
         "agent.local_prompt_progress.prompt_reading_hook",
+        "agent.relay_runtime.managed_callback_guard",
         "agent.replay_cleanup.strip_stale_dangerous_confirmations"
       ]
     },

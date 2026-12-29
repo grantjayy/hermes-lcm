@@ -37,6 +37,9 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Early summaries no longer open telemetry scopes inside the running turn. They run beside
+  it, so these scopes could not close in order, and a long turn ended with the warning
+  `scope handle is not at the top of the stack`. Hermes telemetry now leaves these calls out.
 - Chats of one gateway no longer read each other's rows. They share one SQLite connection, and
   from Python 3.12 on its statement cache could hand one statement to two chats that ran the
   same query at the same moment. One of them then got rows of the other chat, only some of its
