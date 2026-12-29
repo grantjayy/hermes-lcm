@@ -4303,9 +4303,9 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         # Engine clones share these connections. The short session-end timeout
         # must not apply to a sibling's foreground write, and two overlapping
         # session-ends must not interleave their timeout changes. Hold both
-        # store locks until the scope below has restored the timeouts. Never
-        # wait for them: a busy store skips this best-effort flush, which a
-        # 50 ms lock wait would have failed anyway.
+        # store locks until the scope below has restored the timeouts. Reads
+        # hold these locks for some milliseconds, so wait as long as for a
+        # SQLite lock. A store that stays busy skips this best-effort flush.
         session_end_locks = tuple(
             lock
             for lock in (
@@ -4316,7 +4316,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         )
         held_session_end_locks = []
         for lock in session_end_locks:
-            if not lock.acquire(blocking=False):
+            if not lock.acquire(timeout=_SESSION_END_BUSY_TIMEOUT_MS / 1000):
                 break
             held_session_end_locks.append(lock)
         if len(held_session_end_locks) != len(session_end_locks):

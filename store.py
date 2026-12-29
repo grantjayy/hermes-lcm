@@ -970,12 +970,15 @@ class MessageStore:
             batch_size = 1
         after = 0
         while True:
-            rows = self._conn.execute(
-                "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, observed_at "
-                "FROM messages WHERE session_id = ? AND store_id > ? "
-                "ORDER BY store_id LIMIT ?",
-                (session_id, after, batch_size),
-            ).fetchall()
+            # Hold the lock for one page only, so that a save of another chat waits
+            # for the page and not for the work that the caller does on the rows.
+            with self._write_lock:
+                rows = self._conn.execute(
+                    "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, observed_at "
+                    "FROM messages WHERE session_id = ? AND store_id > ? "
+                    "ORDER BY store_id LIMIT ?",
+                    (session_id, after, batch_size),
+                ).fetchall()
             if not rows:
                 return
             for store_id, row_session_id, role, content, tool_call_id, tool_calls, observed_at in rows:
@@ -1183,8 +1186,6 @@ class MessageStore:
         stored value is empty. JSON decoding is deliberately *not* wrapped: a
         malformed value raises, so callers keep the ``try``/``except`` scoping
         that decides whether one bad key aborts a multi-key load or is skipped.
-        Reads are unlocked, matching the store's other read paths (``_write_lock``
-        guards writes only).
         """
         conn = self._conn
         if conn is None:
@@ -1936,7 +1937,12 @@ class MessageStore:
 
 
 def _synchronized(method):
-    """Serialize every operation on the shared SQLite connection."""
+    """Serialize every operation on the shared SQLite connection.
+
+    Reads need the lock too. SQLite refuses a write at once, without the busy
+    timeout, when a read is open on the same connection and another connection
+    has committed since that read began.
+    """
     def locked(self, *args, **kwargs):
         with self._write_lock:
             return method(self, *args, **kwargs)
@@ -1955,18 +1961,23 @@ for _method_name in (
     "unpin",
     "get",
     "get_batch",
+    "scan_evidence_rows",
     "get_range",
     "count_session_load_messages",
     "load_session_page",
+    "load_session_window",
     "get_session_messages",
     "get_session_messages_after",
     "get_session_tail",
     "get_session_count",
     "get_session_token_total",
     "get_source_stats",
+    "scan_session_cleanup_stats",
+    "scan_session_retention_stats",
     "get_source_normalization_plan",
     "normalize_legacy_blank_sources",
     "get_time_bounds",
+    "read_metadata_json",
     "search",
     "_search_like",
     "close",
