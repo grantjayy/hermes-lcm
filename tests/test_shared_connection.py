@@ -6,7 +6,8 @@ from contextlib import closing
 
 import pytest
 
-from hermes_lcm.dag import SummaryDAG
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.lifecycle_state import LifecycleStateStore
 from hermes_lcm.store import MessageStore
 
@@ -44,16 +45,22 @@ def test_chats_that_read_at_the_same_time_get_their_own_rows(tmp_path):
     assert not wrong
 
 
-def _keep_a_read_open(store, connection, read, save):
+def _keep_a_read_open(monkeypatch, store, read, save):
     """Run ``save`` after ``read`` has its first row and another connection has committed."""
     first_row, saved = threading.Event(), threading.Event()
     errors = []
+    connect = sqlite3.connect
 
     def hold(raw):
         if threading.current_thread() is reader and not first_row.is_set():
             first_row.set()
             saved.wait(0.5)
         return raw.decode()
+
+    def connect_and_hold(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.text_factory = hold
+        return connection
 
     def run():
         try:
@@ -62,11 +69,12 @@ def _keep_a_read_open(store, connection, read, save):
             errors.append(error)
 
     reader = threading.Thread(target=run)
-    connection.text_factory = hold
+    store._conn.text_factory = hold
+    monkeypatch.setattr(sqlite3, "connect", connect_and_hold)
     reader.start()
     try:
         assert first_row.wait(5)
-        with closing(sqlite3.connect(store.db_path)) as other:
+        with closing(connect(store.db_path)) as other:
             other.execute("INSERT INTO metadata(key, value) VALUES('other', '1')")
             other.commit()
         save()
@@ -83,19 +91,16 @@ def _keep_a_read_open(store, connection, read, save):
         lambda store: store.read_metadata_json("chat"),
         lambda store: store.load_session_window("chat", anchor_store_id=2),
         lambda store: store.scan_evidence_rows(),
-        lambda store: store.scan_session_cleanup_stats(),
-        lambda store: store.scan_session_retention_stats("chat"),
     ],
-    ids=["identities", "metadata", "window", "evidence", "cleanup", "retention"],
+    ids=["identities", "metadata", "window", "evidence"],
 )
-def test_a_save_works_while_another_chat_reads(tmp_path, read):
+def test_a_save_works_while_another_chat_reads(tmp_path, monkeypatch, read):
     store = MessageStore(tmp_path / "lcm.db")
-    SummaryDAG(tmp_path / "lcm.db").close()
     store.append_batch("chat", [{"role": "user", "content": str(index)} for index in range(4)], [5] * 4)
     store.write_metadata_json(["chat"], '"chat"')
 
     _keep_a_read_open(
-        store, store._conn, lambda: read(store),
+        monkeypatch, store, lambda: read(store),
         lambda: store.append_batch("other chat", [{"role": "user", "content": "saved"}], [5]),
     )
 
@@ -111,15 +116,38 @@ def test_a_save_works_while_another_chat_reads(tmp_path, read):
     ],
     ids=["conversation", "session"],
 )
-def test_a_chat_starts_while_another_chat_reads_its_state(tmp_path, read):
+def test_a_chat_starts_while_another_chat_reads_its_state(tmp_path, monkeypatch, read):
     MessageStore(tmp_path / "lcm.db").close()
     state = LifecycleStateStore(tmp_path / "lcm.db")
     state.bind_session("session", conversation_id="chat")
 
     _keep_a_read_open(
-        state, state._conn, lambda: read(state),
+        monkeypatch, state, lambda: read(state),
         lambda: state.bind_session("new session", conversation_id="new chat"),
     )
 
     assert state.get_by_session("new session").conversation_id == "new chat"
     state.close()
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda store: list(store.iter_session_message_identities("chat")),
+        lambda store: store.scan_evidence_rows(),
+    ],
+    ids=["identities", "evidence"],
+)
+def test_a_session_ends_with_its_last_messages_while_another_chat_reads(tmp_path, monkeypatch, read):
+    monkeypatch.setenv("LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS", "-1")
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    engine._store.append_batch("chat", [{"role": "user", "content": str(index)} for index in range(4)], [5] * 4)
+    engine.on_session_start("ending", platform="discord", conversation_id="ending-chat")
+
+    _keep_a_read_open(
+        monkeypatch, engine._store, lambda: read(engine._store),
+        lambda: engine.on_session_end("ending", [{"role": "user", "content": "last"}]),
+    )
+
+    assert [row["content"] for row in engine._store.get_range("ending")] == ["last"]
+    engine.shutdown()

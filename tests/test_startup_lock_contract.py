@@ -444,45 +444,6 @@ def test_session_end_skips_when_store_busy(tmp_path, monkeypatch, caplog):
         _shutdown(clone_a, clone_b, root)
 
 
-def test_session_end_saves_after_a_short_read_of_another_chat(tmp_path, monkeypatch):
-    monkeypatch.setenv(INTERVAL_ENV, "-1")
-    root, clone_a, clone_b = _engine_family(tmp_path)
-    lock = clone_a._store._write_lock
-    held = threading.Event()
-    asked = threading.Event()
-
-    class ReportingLock:
-        def acquire(self, *args, **kwargs):
-            asked.set()
-            return lock.acquire(*args, **kwargs)
-
-        def release(self):
-            lock.release()
-
-        def __enter__(self):
-            return lock.__enter__()
-
-        def __exit__(self, *exc):
-            return lock.__exit__(*exc)
-
-    def read() -> None:
-        with lock:
-            held.set()
-            asked.wait(JOIN_GUARD_S)
-
-    clone_a._store._write_lock = ReportingLock()
-    reader = threading.Thread(target=read)
-    try:
-        reader.start()
-        assert held.wait(JOIN_GUARD_S)
-        clone_a.on_session_end("session-a", MESSAGES)
-        assert clone_a._store.get_session_count("session-a") == len(MESSAGES)
-    finally:
-        asked.set()
-        reader.join(JOIN_GUARD_S)
-        _shutdown(clone_a, clone_b, root)
-
-
 def test_overlapping_session_end_hooks_restore_timeouts(tmp_path, monkeypatch):
     monkeypatch.setenv(INTERVAL_ENV, "-1")
     root, clone_a, clone_b = _engine_family(tmp_path)

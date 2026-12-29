@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -720,6 +720,26 @@ class MessageStore:
 
     # -- Read operations ----------------------------------------------------
 
+    def _read_apart(self, sql: str, params: tuple = ()) -> List[tuple]:
+        """Run one read on a connection of its own, so that it cannot break a save.
+
+        SQLite refuses a write at once, without the busy timeout, when a read is
+        open on the same connection and another connection has committed since
+        that read began. A read that takes ``_write_lock`` avoids this, but a
+        session end that finds the lock taken skips its last save. Rows of an
+        uncommitted transaction on the shared connection are not visible here.
+        """
+        conn = self._conn
+        if conn is None:
+            raise sqlite3.ProgrammingError("the message store is closed")
+        if self._is_memory_database:
+            # A :memory: database is private to one connection.
+            with self._write_lock:
+                return conn.execute(sql, params).fetchall()
+        uri = f"{Path(self._telemetry_db_path).as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as reader:
+            return reader.execute(sql, params).fetchall()
+
     def get(self, store_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve a single message by store_id."""
         row = self._conn.execute(
@@ -751,7 +771,7 @@ class MessageStore:
         coverage.  Callers must treat ``truncated`` as an honest fallback.
         """
         bounded_limit = min(4096, max(1, int(limit)))
-        rows = self._conn.execute(
+        rows = self._read_apart(
             f"""
             WITH snapshot AS (
                 SELECT {_MESSAGE_SELECT_COLUMNS},
@@ -766,7 +786,7 @@ class MessageStore:
             LIMIT ?
             """,
             (bounded_limit,),
-        ).fetchall()
+        )
         if not rows:
             return {
                 "rows": [],
@@ -970,15 +990,12 @@ class MessageStore:
             batch_size = 1
         after = 0
         while True:
-            # Hold the lock for one page only, so that a save of another chat waits
-            # for the page and not for the work that the caller does on the rows.
-            with self._write_lock:
-                rows = self._conn.execute(
-                    "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, observed_at "
-                    "FROM messages WHERE session_id = ? AND store_id > ? "
-                    "ORDER BY store_id LIMIT ?",
-                    (session_id, after, batch_size),
-                ).fetchall()
+            rows = self._read_apart(
+                "SELECT store_id, session_id, role, content, tool_call_id, tool_calls, observed_at "
+                "FROM messages WHERE session_id = ? AND store_id > ? "
+                "ORDER BY store_id LIMIT ?",
+                (session_id, after, batch_size),
+            )
             if not rows:
                 return
             for store_id, row_session_id, role, content, tool_call_id, tool_calls, observed_at in rows:
@@ -1939,9 +1956,7 @@ class MessageStore:
 def _synchronized(method):
     """Serialize every operation on the shared SQLite connection.
 
-    Reads need the lock too. SQLite refuses a write at once, without the busy
-    timeout, when a read is open on the same connection and another connection
-    has committed since that read began.
+    Reads need the lock too, see ``_read_apart``. That is for reads that can be slow.
     """
     def locked(self, *args, **kwargs):
         with self._write_lock:
@@ -1961,7 +1976,6 @@ for _method_name in (
     "unpin",
     "get",
     "get_batch",
-    "scan_evidence_rows",
     "get_range",
     "count_session_load_messages",
     "load_session_page",
@@ -1972,8 +1986,6 @@ for _method_name in (
     "get_session_count",
     "get_session_token_total",
     "get_source_stats",
-    "scan_session_cleanup_stats",
-    "scan_session_retention_stats",
     "get_source_normalization_plan",
     "normalize_legacy_blank_sources",
     "get_time_bounds",
