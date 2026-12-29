@@ -31,6 +31,9 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Changed
 
+- The summary prompt says that coverage matters more than brevity. Models tended to
+  stop far below the token limit and leave out decisions and open problems. On 28
+  production inputs, scored blind against an answer key, this gained 2 to 5 points of 100.
 - A threshold full sweep has 300 seconds instead of 120, and always uses the
   largest leaf chunk. At 120 seconds it stopped after a few chunks and left most
   of a long history raw.
