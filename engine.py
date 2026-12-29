@@ -148,7 +148,7 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
 )
 from .store import MessageStore, _normalize_observed_at
-from .tokens import count_message_tokens, count_messages_tokens, count_tokens
+from .tokens import count_message_tokens, count_messages_tokens, count_source_tokens, count_tokens
 from .user_messages import (
     KEPT_MESSAGES_OPENING,
     KEPT_ORDER_OPENING,
@@ -2275,7 +2275,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
     ) -> Dict[str, Any]:
         """The request for a leaf summary. An early one has no ``store_ids``: its messages may not be stored yet."""
         if source_tokens is None:
-            source_tokens = count_messages_tokens(chunk)
+            source_tokens = count_source_tokens(chunk)
         return self._summary_request(
             self._serialize_messages(chunk),
             source_tokens=source_tokens,
@@ -2705,6 +2705,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
                 rows,
                 fresh_tail_count=configured_count,
                 fresh_tail_max_tokens=self._config.fresh_tail_max_tokens,
+                stored=True,
             )
             selected = rows[boundary.start:]
             unresolved_tool_boundary = bool(

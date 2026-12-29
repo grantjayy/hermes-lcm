@@ -6,6 +6,8 @@ keeps its own raw history, goes over the threshold and compacts too.
 import copy
 
 import re
+import sys
+import types
 
 import pytest
 
@@ -119,6 +121,38 @@ def test_running_turn_reuses_the_background_summaries(new_engine, summaries, swe
     # The next message is stored once, and nothing else is stored again.
     running.ingest(result + [{"role": "user", "content": "next question"}])
     assert running._store.get_session_count(SESSION) == len(grown) + 1
+
+
+def test_summaries_are_reused_after_the_host_learned_another_image_price(new_engine, summaries, monkeypatch):
+    """Hermes learns what the provider charges for an image while the chat goes on."""
+    price = types.SimpleNamespace(current_image_token_cost=lambda: 700)
+    monkeypatch.setitem(sys.modules, "agent.image_token_cost", price)
+    held = history(8)
+    held[2]["content"] = [
+        {"type": "text", "text": "result-0"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "iVBORw0K" * 100}},
+    ]
+    compress(new_engine(), held)
+    requests = len(summaries)
+
+    price.current_image_token_cost = lambda: 1023
+    result = compress(new_engine(), held)
+
+    assert len(summaries) == requests
+    assert text_of(result).count("SUMMARY-1\n") == 1
+
+
+def test_summaries_are_reused_when_only_one_side_has_what_the_host_added(new_engine, summaries):
+    """Hermes keeps the notes that it sends with a message in ``api_content``. No summary shows them."""
+    held = history(8)
+    compress(new_engine(), held)
+    requests = len(summaries)
+
+    held[0] = {**held[0], "api_content": held[0]["content"] + " a note from the host" * 20}
+    result = compress(new_engine(), held)
+
+    assert len(summaries) == requests
+    assert text_of(result).count("SUMMARY-1\n") == 1
 
 
 def test_only_the_new_part_is_summarized_when_the_turn_grew_a_lot(new_engine, summaries):

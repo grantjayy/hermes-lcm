@@ -452,7 +452,7 @@ def test_a_rest_is_written_when_the_chat_would_stay_nearly_full(new_engine, mode
 
 
 def test_images_neither_slow_the_hook_nor_make_a_short_rest_look_expensive(new_engine, model, monkeypatch):
-    """LCM counts the data of an image as text, which is many times what the provider counts."""
+    """The data of an image is many times as long as what the provider counts for it."""
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "iVBORw0K" * 20_000}}
     engine = new_engine()
     messages = history(7)
@@ -473,6 +473,24 @@ def test_images_neither_slow_the_hook_nor_make_a_short_rest_look_expensive(new_e
     assert not model.asked(early=False)
     assert engine.get_status()["threshold_full_sweep"]["stop_reason"] == "short_rest_kept"
     assert "result-7 data" in text_of(result)
+
+
+def test_an_early_summary_is_used_after_the_host_learned_another_image_price(new_engine, model, monkeypatch):
+    """Hermes learns what the provider charges for an image while the chat goes on."""
+    price = SimpleNamespace(current_image_token_cost=lambda: 700)
+    monkeypatch.setitem(sys.modules, "agent.image_token_cost", price)
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "iVBORw0K" * 100}}
+    engine = new_engine()
+    messages = history(7)
+    messages[2] = {**messages[2], "content": [{"type": "text", "text": "result-0 screenshot"}, image]}
+    before_request(engine, messages)
+    finish(engine)
+
+    price.current_image_token_cost = lambda: 1023
+    compress(engine, messages)
+
+    assert model.asked(early=True)
+    assert not [found for found in model.asked(early=False) if "result-0" in found]
 
 
 def test_the_kept_rest_opens_the_first_chunk_of_the_next_sweep(new_engine, model):
