@@ -19,6 +19,7 @@ avoid an import cycle (staticmethod resolution is identical).
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import re
@@ -68,6 +69,17 @@ _SUMMARY_LABEL_RE = re.compile(
 # keeps the legacy path so the retry is preserved.
 _MULTISET_REPLAY_MIN_MESSAGES = 8
 _MULTISET_REPLAY_SHORT_MIN_MESSAGES = 4
+
+
+def _matching_sent_text(method):
+    """Compare with the store under ``_sent_text_scope`` of the method's messages."""
+
+    @functools.wraps(method)
+    def wrapper(self, messages: List[Dict[str, Any]]):
+        with self._sent_text_scope(messages):
+            return method(self, messages)
+
+    return wrapper
 
 
 class ReconcileMixin:
@@ -162,7 +174,44 @@ class ReconcileMixin:
         finally:
             self._replay_identity_memo = None
 
+    @contextlib.contextmanager
+    def _sent_text_scope(self, messages: List[Dict[str, Any]]):
+        """Treat the sent and the saved text of a user message as one text.
+
+        A host can send a user message with text that it does not save: a note
+        about a background result, or recalled memory. It then keeps the sent
+        text in ``api_content``. The store holds one of the two, depending on
+        which one ``content`` had when the message arrived. Within this scope
+        each identity with a sent text of ``messages`` gets the saved text, for
+        stored rows and for active messages.
+        """
+        saved_by_sent: dict[str, str] = {}
+        for msg in messages:
+            sent = msg.get("api_content")
+            if msg.get("role") != "user" or not isinstance(sent, str) or not sent:
+                continue
+            saved = normalize_content_value(msg.get("content")) or ""
+            # The store and ``content`` are redacted here. The sidecar is as the host sent it.
+            sent = redact_sensitive_value(sent, self._config, parse_json_strings=False)
+            if sent != saved:
+                saved_by_sent.setdefault(sent, saved)
+        previous = getattr(self, "_saved_text_by_sent_text", None)
+        self._saved_text_by_sent_text = saved_by_sent
+        try:
+            yield
+        finally:
+            self._saved_text_by_sent_text = previous
+
+    def _identity_with_saved_text(self, identity: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
+        saved_by_sent = getattr(self, "_saved_text_by_sent_text", None)
+        if not saved_by_sent or identity[0] != "user" or identity[1] not in saved_by_sent:
+            return identity
+        return (identity[0], saved_by_sent[identity[1]], *identity[2:])
+
     def _message_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
+        return self._identity_with_saved_text(self._memoized_replay_identity(msg, stored_row=stored_row))
+
+    def _memoized_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
         memo = getattr(self, "_replay_identity_memo", None)
         if memo is None:
             return self._compute_message_replay_identity(msg, stored_row=stored_row)
@@ -1235,8 +1284,8 @@ class ReconcileMixin:
                         for call_id, form in signature:
                             stored_call_forms.setdefault(call_id, set()).add(form)
                 else:
-                    _role, content, _tool_call_id, identity_tool_calls = self._compute_message_replay_identity(
-                        row, stored_row=True
+                    _role, content, _tool_call_id, identity_tool_calls = self._identity_with_saved_text(
+                        self._compute_message_replay_identity(row, stored_row=True)
                     )
                     key = self._multiset_text_identity(role, content or "", identity_tool_calls)
                     if key in wanted_text_keys:
@@ -1397,6 +1446,7 @@ class ReconcileMixin:
                 new_indices.append(idx)
         return new_indices, stored_rows, already_stored
 
+    @_matching_sent_text
     def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
         self._reconcile_multiset_persist_indices = None
@@ -1647,6 +1697,7 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
+    @_matching_sent_text
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 

@@ -40,6 +40,13 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A summary links all the messages that it was written from, also when the host saved one
+  of them with a shorter text than it sent. The host adds a note for the model to a notice
+  about a background result and saves the notice without it. After a compaction LCM took the
+  saved text for a new message, stored a second copy at the end, and linked that one. The
+  messages between the two rows then got no link, and `lcm_expand` did not show them. LCM
+  now treats both texts as one message. A summary without any stored message also no longer
+  sets the compaction frontier back to the start of the session.
 - A picture counts as many tokens as the host has learned that the provider charges for it, or
   1,500. LCM counted the base64 data of a picture as text, so ten screenshots counted as
   several hundred thousand tokens and the chat was compacted far below its threshold. Documents,
