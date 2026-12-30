@@ -176,40 +176,54 @@ class ReconcileMixin:
 
     @contextlib.contextmanager
     def _sent_text_scope(self, messages: List[Dict[str, Any]]):
-        """Treat the sent and the saved text of a user message as one text.
+        """Give the stored rows of ``messages`` the text that the host saved.
 
         A host can send a user message with text that it does not save: a note
         about a background result, or recalled memory. It then keeps the sent
-        text in ``api_content``. The store holds one of the two, depending on
-        which one ``content`` had when the message arrived. Within this scope
-        each identity with a sent text of ``messages`` gets the saved text, for
-        stored rows and for active messages.
+        text in ``api_content``. The store holds what ``content`` was when the
+        message arrived: the saved text, the text with the note, or all of it.
+        The timestamp says which message a row is, because a later message can
+        have the same words.
         """
-        saved_by_sent: dict[str, str] = {}
+        sent_texts: dict[float, list[tuple[str, str]]] = {}
         for msg in messages:
             sent = msg.get("api_content")
             if msg.get("role") != "user" or not isinstance(sent, str) or not sent:
                 continue
-            saved = normalize_content_value(msg.get("content")) or ""
+            observed_at = _normalize_observed_at(msg.get("timestamp"))
+            if observed_at is None:
+                continue
             # The store and ``content`` are redacted here. The sidecar is as the host sent it.
             sent = redact_sensitive_value(sent, self._config, parse_json_strings=False)
-            if sent != saved:
-                saved_by_sent.setdefault(sent, saved)
-        previous = getattr(self, "_saved_text_by_sent_text", None)
-        self._saved_text_by_sent_text = saved_by_sent
+            saved = normalize_content_value(msg.get("content")) or ""
+            sent_texts.setdefault(observed_at, []).append((sent, saved))
+        previous = getattr(self, "_sent_texts_by_time", None)
+        self._sent_texts_by_time = sent_texts
         try:
             yield
         finally:
-            self._saved_text_by_sent_text = previous
+            self._sent_texts_by_time = previous
 
-    def _identity_with_saved_text(self, identity: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
-        saved_by_sent = getattr(self, "_saved_text_by_sent_text", None)
-        if not saved_by_sent or identity[0] != "user" or identity[1] not in saved_by_sent:
+    def _identity_with_saved_text(
+        self,
+        row: Dict[str, Any],
+        identity: tuple[str, str, str, str],
+    ) -> tuple[str, str, str, str]:
+        sent_texts = getattr(self, "_sent_texts_by_time", None)
+        role, stored, *rest = identity
+        if not sent_texts or role != "user":
             return identity
-        return (identity[0], saved_by_sent[identity[1]], *identity[2:])
+        for sent, saved in sent_texts.get(row.get("observed_at"), ()):
+            # The host puts recalled text behind the message, after an empty line.
+            # An edited message can keep its timestamp. The row with the text from
+            # before the edit does not hold the saved text, so it stays another message.
+            if saved in stored and (stored == sent or sent.startswith(stored + "\n\n")):
+                return (role, saved, *rest)
+        return identity
 
     def _message_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
-        return self._identity_with_saved_text(self._memoized_replay_identity(msg, stored_row=stored_row))
+        identity = self._memoized_replay_identity(msg, stored_row=stored_row)
+        return self._identity_with_saved_text(msg, identity) if stored_row else identity
 
     def _memoized_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
         memo = getattr(self, "_replay_identity_memo", None)
@@ -1285,7 +1299,7 @@ class ReconcileMixin:
                             stored_call_forms.setdefault(call_id, set()).add(form)
                 else:
                     _role, content, _tool_call_id, identity_tool_calls = self._identity_with_saved_text(
-                        self._compute_message_replay_identity(row, stored_row=True)
+                        row, self._compute_message_replay_identity(row, stored_row=True)
                     )
                     key = self._multiset_text_identity(role, content or "", identity_tool_calls)
                     if key in wanted_text_keys:

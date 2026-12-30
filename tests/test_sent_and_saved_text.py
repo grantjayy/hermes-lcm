@@ -155,6 +155,61 @@ def test_the_same_notice_again_is_a_new_message(engine):
     assert len(_stored(engine)) == 13
 
 
+def test_a_new_turn_with_the_words_of_an_old_one_is_stored(engine):
+    """Only the timestamp tells them apart, and the old turn is not in the list."""
+    old = _turn(3, notice=True)
+    engine._ingest_messages(old)
+    new = [{**message, "timestamp": message["timestamp"] + 900} for message in old]
+
+    engine.on_session_start(SESSION_ID, platform="cli")
+    engine._ingest_messages(_as_saved(new))
+
+    assert len(_stored(engine)) == 4
+
+
+def test_a_repeated_notice_is_linked_to_its_own_row(engine):
+    old = [*_history([1]), _turn(3, notice=True)[0]]
+    engine._ingest_messages(old)
+    repeated = {**old[-1], "timestamp": FIRST_STAMP + 900}
+    loaded = _as_saved([*old[:2], repeated, *_history([95])])
+
+    engine.on_session_start(SESSION_ID, platform="cli")
+    engine._ingest_messages(loaded)
+
+    row = next(row for row in _stored(engine) if row["observed_at"] == FIRST_STAMP + 900)
+    assert engine._get_store_id_map_for_messages(loaded)[id(loaded[2])] == row["store_id"]
+
+
+def test_a_notice_that_was_sent_with_recalled_text_matches(engine):
+    """Three texts: saved, with the note (stored), and with the note and the recalled text (sent)."""
+    history = _history(range(10), notices={9})
+    compressed = engine.compress(history)
+    loaded = _as_saved(compressed)
+    notice = next(message for message in loaded if "api_content" in message)
+    notice["api_content"] += "\n\n<memory>Recalled for this turn.\n\nMore.</memory>"
+
+    engine.on_session_start(SESSION_ID, platform="cli")
+    engine.compress([*loaded, *_history(range(10, 20))])
+
+    rows = _stored(engine)
+    assert len(rows) == 40
+    assert sorted(_leaf_sources(engine)) == [row["store_id"] for row in rows][:36]
+
+
+def test_an_edited_message_with_the_same_timestamp_is_stored(engine):
+    """A platform can deliver an edit with the timestamp of the first send."""
+    history = _history(range(5))
+    engine._ingest_messages(history)
+    edited = [dict(message) for message in history]
+    edited[8]["content"] += "\n\nAnd one more thing."
+    edited[8]["api_content"] = edited[8]["content"] + "\n\n<memory>Recalled.</memory>"
+
+    engine.on_session_start(SESSION_ID, platform="cli")
+    engine._ingest_messages(edited)
+
+    assert any(row["content"].endswith("And one more thing.") for row in _stored(engine))
+
+
 def test_a_redacted_notice_matches_its_stored_row(engine):
     engine._config.sensitive_patterns_enabled = True
     history = _history(range(5), notices={2})
