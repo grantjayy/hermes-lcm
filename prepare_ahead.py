@@ -196,19 +196,26 @@ class PreparedSummaries:
                 self._calls.move_to_end(key)
                 if not retry or known.answer is not None or not known.done.is_set():
                     return
-            else:
-                # A quiet chat can need its answers only hours later. So a busy one must not push them out.
-                needed = set().union(*(plan.needed() for plan in self._plans.values()))
-                others = [old for old in self._calls if old not in needed]
-                if len(others) >= self._keep:
-                    oldest = next((old for old in others if self._calls[old].done.is_set()), None)
-                    if oldest is None:
-                        return
-                    del self._calls[oldest]
+            elif not self._drop_extra(coming=1):
+                return
             call = self._calls[key] = _Call(chat)
         # The context carries the profile, so that the call uses its account and settings.
         run = contextvars.copy_context().run
         threading.Thread(target=run, args=(self._write, call, ask), name="lcm-early-summary", daemon=True).start()
+
+    def _drop_extra(self, *, coming: int = 0) -> bool:
+        """Drop the oldest answers beyond the limit. The caller holds the lock.
+
+        An answer that a chat still needs does not count. A quiet chat can need it only hours later,
+        so busy ones must not push it out. Returns whether the ``coming`` calls fit.
+        """
+        needed = set().union(*(plan.needed() for plan in self._plans.values()))
+        others = [key for key in self._calls if key not in needed]
+        extra = max(0, len(others) + coming - self._keep)
+        finished = [key for key in others if self._calls[key].done.is_set()]
+        for key in finished[:extra]:
+            del self._calls[key]
+        return extra <= len(finished)
 
     def _write(self, call: _Call, ask: Callable[[], Answer]) -> None:
         try:
@@ -277,16 +284,18 @@ class PreparedSummaries:
                     del self._calls[key]
 
     def cancel(self, chat: Optional[str] = None, *, keep: Collection[str] = ()) -> None:
-        """Stop the unfinished calls of one chat, or of all chats."""
+        """Stop the unfinished calls of one chat, or of all chats, and drop answers beyond the limit."""
         with self._lock:
             keys = [key for key, call in self._calls.items() if key not in keep and chat in (None, call.chat)]
         self.stop(keys)
+        with self._lock:
+            self._drop_extra()
 
     def forget(self, chat: str) -> None:
         """The chat was reset: nothing that it asked for is needed again."""
-        self.cancel(chat)
         with self._lock:
             self._plans.pop(chat, None)
+        self.cancel(chat)
 
 
 def _session_source(state_db: Path, session_id: str) -> Optional[str]:
