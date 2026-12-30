@@ -82,10 +82,16 @@ class _Plan:
     # First message of a chunk (its replay identity) -> messages, characters and tokens in the chunk.
     chunks: Dict[tuple, tuple[int, int, int]] = field(default_factory=dict)
     rest_closed: bool = False
+    # Keys of the calls for those chunks.
+    leaf_calls: Collection[str] = ()
     # Node ids, focus topic and key of each condensation.
     condensations: List[tuple[tuple[int, ...], Optional[str], str]] = field(default_factory=list)
     # Keys of the calls that the last sweep asked for or took over.
     sweep_calls: Collection[str] = ()
+
+    def needed(self) -> set[str]:
+        """Keys of the calls whose answers the next compaction takes."""
+        return {*self.leaf_calls, *(key for *_, key in self.condensations)}
 
 
 def request_key(request: Dict[str, Any]) -> str:
@@ -190,11 +196,15 @@ class PreparedSummaries:
                 self._calls.move_to_end(key)
                 if not retry or known.answer is not None or not known.done.is_set():
                     return
-            elif len(self._calls) >= self._keep:
-                oldest = next((old for old, call in self._calls.items() if call.done.is_set()), None)
-                if oldest is None:
-                    return
-                del self._calls[oldest]
+            else:
+                # A quiet chat can need its answers only hours later. So a busy one must not push them out.
+                needed = set().union(*(plan.needed() for plan in self._plans.values()))
+                others = [old for old in self._calls if old not in needed]
+                if len(others) >= self._keep:
+                    oldest = next((old for old in others if self._calls[old].done.is_set()), None)
+                    if oldest is None:
+                        return
+                    del self._calls[oldest]
             call = self._calls[key] = _Call(chat)
         # The context carries the profile, so that the call uses its account and settings.
         run = contextvars.copy_context().run
@@ -446,7 +456,8 @@ class PrepareAheadMixin:
             start += len(chunk)
         # A new message from the user changes the focus, and so every request. Calls for the old
         # requests would only hold the slots.
-        wanted = {*keys, *(key for *_, key in plan.condensations)}
+        plan.leaf_calls = keys
+        wanted = plan.needed()
         prepared.cancel(chat, keep=wanted)
         if sweeping:
             self._sweep_calls = plan.sweep_calls = wanted
@@ -499,8 +510,8 @@ class PrepareAheadMixin:
         if later:
             self._start_early_condensations(target_tokens, focus_topic)
         if drained:
-            plan.chunks, plan.rest_closed = {}, False
-            prepared.cancel(chat, keep={key for *_, key in plan.condensations})
+            plan.chunks, plan.leaf_calls, plan.rest_closed = {}, (), False
+            prepared.cancel(chat, keep=plan.needed())
         return stored, later
 
     def _store_early_condensations(self) -> int:

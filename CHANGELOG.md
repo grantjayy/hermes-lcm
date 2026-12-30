@@ -40,6 +40,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- An early summary stays in memory until its chat has used it. All chats of a profile shared
+  the newest 64 answers, and used ones kept their place. So busy chats pushed out what a
+  quieter one still needed, mostly its summaries of summaries, which are written one
+  compaction ahead. That chat then wrote them again while it waited, for several minutes.
 - A picture counts as many tokens as the host has learned that the provider charges for it, or
   1,500. LCM counted the base64 data of a picture as text, so ten screenshots counted as
   several hundred thousand tokens and the chat was compacted far below its threshold. Documents,
