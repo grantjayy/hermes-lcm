@@ -40,6 +40,13 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A summary links all the messages that it was written from, also when the host saved one
+  of them with a shorter text than it sent. The host adds a note for the model to a notice
+  about a background result and saves the notice without it. After a compaction LCM took the
+  saved text for a new message, stored a second copy at the end, and linked that one. The
+  messages between the two rows then got no link, and `lcm_expand` did not show them. LCM
+  now treats both texts as one message. A summary without any stored message also no longer
+  sets the compaction frontier back to the start of the session.
 - An early summary stays in memory until its chat has used it. All chats of a profile shared
   the newest 64 answers, and used ones kept their place. So busy chats pushed out what a
   quieter one still needed, mostly its summaries of summaries, which are written one

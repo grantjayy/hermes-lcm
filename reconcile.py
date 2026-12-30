@@ -19,6 +19,7 @@ avoid an import cycle (staticmethod resolution is identical).
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import re
@@ -68,6 +69,17 @@ _SUMMARY_LABEL_RE = re.compile(
 # keeps the legacy path so the retry is preserved.
 _MULTISET_REPLAY_MIN_MESSAGES = 8
 _MULTISET_REPLAY_SHORT_MIN_MESSAGES = 4
+
+
+def _matching_sent_text(method):
+    """Compare with the store under ``_sent_text_scope`` of the method's messages."""
+
+    @functools.wraps(method)
+    def wrapper(self, messages: List[Dict[str, Any]]):
+        with self._sent_text_scope(messages):
+            return method(self, messages)
+
+    return wrapper
 
 
 class ReconcileMixin:
@@ -162,7 +174,58 @@ class ReconcileMixin:
         finally:
             self._replay_identity_memo = None
 
+    @contextlib.contextmanager
+    def _sent_text_scope(self, messages: List[Dict[str, Any]]):
+        """Give the stored rows of ``messages`` the text that the host saved.
+
+        A host can send a user message with text that it does not save: a note
+        about a background result, or recalled memory. It then keeps the sent
+        text in ``api_content``. The store holds what ``content`` was when the
+        message arrived: the saved text, the text with the note, or all of it.
+        The timestamp says which message a row is, because a later message can
+        have the same words.
+        """
+        sent_texts: dict[float, list[tuple[str, str]]] = {}
+        for msg in messages:
+            sent = msg.get("api_content")
+            if msg.get("role") != "user" or not isinstance(sent, str) or not sent:
+                continue
+            observed_at = _normalize_observed_at(msg.get("timestamp"))
+            if observed_at is None:
+                continue
+            # The store and ``content`` are redacted here. The sidecar is as the host sent it.
+            sent = redact_sensitive_value(sent, self._config, parse_json_strings=False)
+            saved = normalize_content_value(msg.get("content")) or ""
+            sent_texts.setdefault(observed_at, []).append((sent, saved))
+        previous = getattr(self, "_sent_texts_by_time", None)
+        self._sent_texts_by_time = sent_texts
+        try:
+            yield
+        finally:
+            self._sent_texts_by_time = previous
+
+    def _identity_with_saved_text(
+        self,
+        row: Dict[str, Any],
+        identity: tuple[str, str, str, str],
+    ) -> tuple[str, str, str, str]:
+        sent_texts = getattr(self, "_sent_texts_by_time", None)
+        role, stored, *rest = identity
+        if not sent_texts or role != "user":
+            return identity
+        for sent, saved in sent_texts.get(row.get("observed_at"), ()):
+            # The host puts recalled text behind the message, after an empty line.
+            # An edited message can keep its timestamp. The row with the text from
+            # before the edit does not hold the saved text, so it stays another message.
+            if saved in stored and (stored == sent or sent.startswith(stored + "\n\n")):
+                return (role, saved, *rest)
+        return identity
+
     def _message_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
+        identity = self._memoized_replay_identity(msg, stored_row=stored_row)
+        return self._identity_with_saved_text(msg, identity) if stored_row else identity
+
+    def _memoized_replay_identity(self, msg: Dict[str, Any], *, stored_row: bool = False) -> tuple[str, str, str, str]:
         memo = getattr(self, "_replay_identity_memo", None)
         if memo is None:
             return self._compute_message_replay_identity(msg, stored_row=stored_row)
@@ -1235,8 +1298,8 @@ class ReconcileMixin:
                         for call_id, form in signature:
                             stored_call_forms.setdefault(call_id, set()).add(form)
                 else:
-                    _role, content, _tool_call_id, identity_tool_calls = self._compute_message_replay_identity(
-                        row, stored_row=True
+                    _role, content, _tool_call_id, identity_tool_calls = self._identity_with_saved_text(
+                        row, self._compute_message_replay_identity(row, stored_row=True)
                     )
                     key = self._multiset_text_identity(role, content or "", identity_tool_calls)
                     if key in wanted_text_keys:
@@ -1397,6 +1460,7 @@ class ReconcileMixin:
                 new_indices.append(idx)
         return new_indices, stored_rows, already_stored
 
+    @_matching_sent_text
     def _reconcile_ingest_cursor_from_store(self, messages: List[Dict[str, Any]]) -> int:
         """Infer the in-memory cursor for an existing session after process restart."""
         self._reconcile_multiset_persist_indices = None
@@ -1647,6 +1711,7 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
+    @_matching_sent_text
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
