@@ -64,6 +64,7 @@ class _Call:
         self.done = threading.Event()
         self.cancelled = threading.Event()
         self.answer: Optional[Answer] = None  # stays None when the model gave no summary
+        self.taken = False  # whether a compaction has got the answer
         # Signs of life, for the compaction that waits for this call.
         self.outputs = 0
         self.prompt_seconds = 0.0
@@ -206,11 +207,11 @@ class PreparedSummaries:
     def _drop_extra(self, *, coming: int = 0) -> bool:
         """Drop the oldest answers beyond the limit. The caller holds the lock.
 
-        An answer that a chat still needs does not count. A quiet chat can need it only hours later,
-        so busy ones must not push it out. Returns whether the ``coming`` calls fit.
+        An answer that a chat needs does not count until a compaction has taken it. A quiet chat can do
+        that hours later, so busy ones must not push it out. Returns whether the ``coming`` calls fit.
         """
         needed = set().union(*(plan.needed() for plan in self._plans.values()))
-        others = [key for key in self._calls if key not in needed]
+        others = [key for key, call in self._calls.items() if call.taken or key not in needed]
         extra = max(0, len(others) + coming - self._keep)
         finished = [key for key in others if self._calls[key].done.is_set()]
         for key in finished[:extra]:
@@ -272,6 +273,9 @@ class PreparedSummaries:
         while not call.done.wait(_POLL_SECONDS):
             check()
         check()
+        with self._lock:
+            call.taken = True
+            self._drop_extra()
         return call.answer
 
     def stop(self, keys: Collection[str]) -> None:
@@ -520,7 +524,7 @@ class PrepareAheadMixin:
             self._start_early_condensations(target_tokens, focus_topic)
         if drained:
             plan.chunks, plan.leaf_calls, plan.rest_closed = {}, (), False
-            prepared.cancel(chat, keep=plan.needed())
+        prepared.cancel(chat, keep=plan.needed())
         return stored, later
 
     def _store_early_condensations(self) -> int:

@@ -807,8 +807,7 @@ def test_answers_that_no_chat_needs_anymore_count_towards_the_limit(change):
         prepared.start(key, "chat", lambda key=key: (key, 1))
         prepared._calls[key].done.wait(WAIT)
     if change == "used":
-        prepared.plan("quiet chat").leaf_calls = []
-        prepared.cancel("quiet chat")
+        assert [prepared.take(key) for key in "abc"] == [("a", 1), ("b", 1), ("c", 1)]
     else:
         prepared.forget("quiet chat")
     assert [key for key in "abcde" if prepared.is_ready(key)] == ["d", "e"]
@@ -985,7 +984,22 @@ def test_a_busy_chat_does_not_push_out_what_a_quiet_one_needs(new_engine, model)
     assert [(request["depth"], request["early"]) for request in model.requests[asked:]] == [(1, True)]
     # What the quiet chat has used makes room again.
     needed = quiet._early_plan().needed() | busy._early_plan().needed()
-    assert len(quiet._storage.prepared._calls.keys() - needed) == 8
+    assert len(quiet._storage.prepared._calls.keys() - needed) <= 8
+
+
+def test_a_sweep_that_stops_at_its_limit_frees_the_answers_that_it_used(new_engine, model):
+    engine = new_engine()
+    messages = history(27)
+    before_request(engine, messages, share=0.98)
+    finish(engine)
+    prepared = engine._storage.prepared
+    prepared._keep = 2
+
+    compress(engine, messages)
+
+    assert len(leaves(engine)) == 12 and engine._last_threshold_full_sweep["stop_reason"] == "pass_budget_exhausted"
+    assert engine._early_plan().leaf_calls  # the rest of the backlog is still planned
+    assert len(prepared._calls) == 2
 
 
 def test_a_late_condensation_is_the_one_that_the_sweep_would_have_written(new_engine, model):
