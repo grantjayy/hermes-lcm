@@ -3,6 +3,10 @@
 Hermes counts the compactions of one turn and stops at a limit. It resets the count when
 a committed compaction reported progress and the next provider prompt is below the
 threshold. ``_Host`` applies those gates without a Hermes installation or a model call.
+
+Every host sends a compression boundary after it stored a compaction. An older host also
+reads the progress flag of any engine and records the compaction. A newer one reads that
+flag from its own compressor only, so LCM has to record the compaction at the boundary.
 """
 
 import pytest
@@ -17,8 +21,9 @@ MARGINAL = 3_601
 
 
 class _Host:
-    def __init__(self, engine):
+    def __init__(self, engine, reads_engine_progress):
         self.engine = engine
+        self.reads_engine_progress = reads_engine_progress
         self.attempts = 0
         self.messages = [{"role": "system", "content": "Complete the checks."}]
 
@@ -33,7 +38,11 @@ class _Host:
         self.commit()
 
     def commit(self):
-        progress = getattr(self.engine, "_last_compression_made_progress", False)
+        progress = self.reads_engine_progress and self.engine._last_compression_made_progress
+        session = self.engine._session_id
+        self.engine.on_session_start(
+            session, boundary_reason="compression", old_session_id=session, platform="cli"
+        )
         self.engine.last_prompt_tokens = -1
         if progress:
             self.record_boundary()
@@ -53,20 +62,19 @@ class _Host:
             self.attempts = 0
 
 
-@pytest.fixture
-def host(tmp_path, monkeypatch):
+@pytest.fixture(params=[True, False], ids=["older-host", "newer-host"])
+def host(request, tmp_path, monkeypatch):
     engine = LCMEngine(
         config=LCMConfig(
             database_path=str(tmp_path / "budget.db"), fresh_tail_count=4, leaf_chunk_tokens=400
         )
     )
-    engine._session_id = "long-turn"
-    engine.context_length = 200_000
+    engine.on_session_start("long-turn", platform="cli", context_length=200_000)
     engine.threshold_tokens = THRESHOLD
     monkeypatch.setattr(
         lcm_engine, "summarize_with_escalation", lambda **kwargs: ("Checks done. Continue.", 1)
     )
-    yield _Host(engine)
+    yield _Host(engine, request.param)
     engine.shutdown()
 
 
@@ -114,6 +122,17 @@ def test_growth_after_a_compaction_with_room_is_not_a_compaction_without_room(ho
     host.compact()
     host.respond(ROOMY)
     assert host.attempts == 0
+
+
+def test_compaction_that_the_host_refused_to_store_does_not_reset_the_limit(host):
+    host.compact()
+    host.respond(ROOMY)
+    host.attempts += 1
+    filler = [{"role": "user", "content": "detail " * 200}, {"role": "assistant", "content": "ok " * 200}]
+    host.engine.compress(host.messages + filler * 10)
+    assert host.engine._last_compression_made_progress
+    host.respond(ROOMY)
+    assert host.attempts == 1
 
 
 def test_failed_compaction_does_not_reset_the_limit(host, monkeypatch):

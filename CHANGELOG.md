@@ -40,6 +40,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A long turn keeps compacting on newer Hermes versions too. Hermes now reads the result of a
+  compaction from its own compressor only, so every LCM compaction again counted toward
+  `compression.max_attempts`. LCM now records the result itself when Hermes reports that it
+  stored the compaction. Compactions that barely help stay limited.
 - A reply that the chat has already shown stays visible after a compaction. The host stores the
   reply of a turn that a background result started as hidden, and decides after the turn whether
   it shows. LCM had copied the message before that decision and handed the old copy to the next
