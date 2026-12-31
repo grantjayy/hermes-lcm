@@ -5307,8 +5307,27 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         if identities == getattr(self, "_last_active_replay_source_identities", None):
             cached = getattr(self, "_last_active_replay_messages", None)
             if cached is not None:
-                return self._copy_active_replay_messages_preserving_generated_ids(cached)
+                copied = self._copy_active_replay_messages_preserving_generated_ids(cached)
+                return self._show_as_the_host_does(copied, original_messages)
         return None
+
+    @staticmethod
+    def _show_as_the_host_does(
+        cached: List[Dict[str, Any]],
+        incoming: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Give each cached message the display fields of the incoming one that it stands for.
+
+        The host can decide after the turn, when the cache already holds its copy, whether a reply shows.
+        The replay identity ignores these fields, so without this a compaction stores the reply hidden again.
+        """
+        for copy, message in zip(cached, incoming):
+            for field in ("display_kind", "display_metadata"):
+                if field in message:
+                    copy[field] = message[field]
+                else:
+                    copy.pop(field, None)
+        return cached
 
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any]) -> bool:
         """Return true for active-context scaffolding that should not be re-ingested."""
@@ -6075,8 +6094,11 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
                     ]
                     if current_prefix_identities == cached_source_identities[:cursor]:
                         replay_messages = (
-                            self._copy_active_replay_messages_preserving_generated_ids(
-                                cached_active_replay_messages[:cursor]
+                            self._show_as_the_host_does(
+                                self._copy_active_replay_messages_preserving_generated_ids(
+                                    cached_active_replay_messages[:cursor]
+                                ),
+                                messages[:cursor],
                             )
                             + replay_messages[cursor:]
                         )
