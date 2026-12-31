@@ -18,6 +18,7 @@ import pytest
 from hermes_lcm import engine as lcm_engine, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from tests.host_marks import without_marks
 
 
 SESSION = "compaction-save-session"
@@ -111,7 +112,7 @@ def _run_compaction(engine, history, generation):
             generation.reset(token)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        active = pool.submit(copy_context().run, worker).result(timeout=10)
+        active = without_marks(pool.submit(copy_context().run, worker).result(timeout=10))
     assert engine.last_compression_status == "compacted"
     assert len(active) == 3 and SUMMARY in active[0]["content"]
     assert active[-2:] == history[-2:]

@@ -40,6 +40,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A long chat saves its compactions faster. LCM did not tell the host which messages it had kept,
+  so the host stored each of them again and left the first copy in the visible history. Every later
+  save read all these pairs again while it held the database, and other chats waited for it. LCM now
+  marks the kept messages, and the host retires the rows that they replace. Pairs that an earlier
+  compaction stored stay as they are.
 - A long turn keeps compacting on newer Hermes versions too. Hermes now reads the result of a
   compaction from its own compressor only, so every LCM compaction again counted toward
   `compression.max_attempts`. LCM now records the result itself when Hermes reports that it

@@ -15,6 +15,7 @@ import pytest
 from hermes_lcm import engine as lcm_engine, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from tests.host_marks import without_marks
 
 SESSION = "compaction-save-session"
 CHAT = "compaction-save-chat"
@@ -130,7 +131,7 @@ def _write_compacted_chat(config, db, history, expected_history, monkeypatch):
             return writer.compress(deepcopy(history[:-1]), current_tokens=tokens.count_messages_tokens(history[:-1]))
 
         with ThreadPoolExecutor(max_workers=1) as pool:
-            active = pool.submit(copy_context().run, compact).result()
+            active = without_marks(pool.submit(copy_context().run, compact).result())
         assert writer.last_compression_status == "compacted"
         assert len(active) == 3 and SUMMARY in active[0]["content"]
         assert active[1:] == history[-3:-1]

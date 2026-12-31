@@ -8,6 +8,7 @@ import pytest
 from hermes_lcm import escalation, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from tests.host_marks import without_marks
 
 
 SESSION = "physical-provenance"
@@ -121,7 +122,7 @@ def _compacted(engine, db):
     engine._ingest_messages(inputs)
     original_rows, originals, _, _ = _snapshot(db)
     _verify_originals(originals, inputs)
-    active = engine.compress(inputs, current_tokens=100_000, force=True)
+    active = without_marks(engine.compress(inputs, current_tokens=100_000, force=True))
     assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
     assert len(active) < len(inputs) and any(SUMMARY in msg["content"] for msg in active)
     assert [msg["content"] for msg in active[-2:]] == [msg["content"] for msg in inputs[-2:]]

@@ -23,6 +23,7 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import externalize_ingest_payload
 from hermes_lcm.tokens import count_message_tokens, count_messages_tokens, count_tokens
+from tests.host_marks import without_marks
 
 
 @pytest.fixture
@@ -10752,7 +10753,7 @@ class TestEngineCompress:
         ]
 
         try:
-            result = instance.compress(messages)
+            result = without_marks(instance.compress(messages))
             nodes = instance._dag.get_session_nodes("summary-marker-session")
         finally:
             instance.shutdown()
@@ -11280,7 +11281,7 @@ class TestEngineCompress:
 
         esc._call_llm_for_summary = mock_summarize
         try:
-            result = engine.compress(messages)
+            result = without_marks(engine.compress(messages))
 
             # System prompt should be first
             assert result[0]["role"] == "system"
@@ -11424,7 +11425,7 @@ class TestEngineCompress:
         ]
         messages = [{"role": "system", "content": "sys"}] + compacted_messages + fresh_tail
 
-        result = instance.compress(messages)
+        result = without_marks(instance.compress(messages))
 
         nodes = instance._dag.get_session_nodes("content-parts-session")
         stored_rows = instance._store.get_session_messages("content-parts-session")
@@ -11882,7 +11883,7 @@ class TestEngineCompress:
         monkeypatch.setattr(instance, "_assemble_context", count_publication)
         try:
             tokens_before = count_messages_tokens(messages)
-            compressed = instance.compress(messages, current_tokens=tokens_before)
+            compressed = without_marks(instance.compress(messages, current_tokens=tokens_before))
             telemetry = instance.get_status()["threshold_full_sweep"]
 
             assert len(calls) > 1
@@ -21116,7 +21117,7 @@ class TestDeferredMaintenanceDebt:
         monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("critical debt summary", 1))
         monkeypatch.setattr(engine, "_assemble_context", self._assemble_system_and_tail)
 
-        compressed = engine.compress(messages, current_tokens=90)
+        compressed = without_marks(engine.compress(messages, current_tokens=90))
         state = engine._lifecycle.get_by_conversation(engine._conversation_id)
 
         assert state is not None
@@ -21503,7 +21504,7 @@ class TestAssemblyGuardrails:
             {"role": "assistant", "content": "d" * 20},
         ]
 
-        result = instance.compress(messages, current_tokens=90)
+        result = without_marks(instance.compress(messages, current_tokens=90))
 
         assert len(result) < len(messages)
         assert result[-2:] == messages[-2:]
@@ -21540,7 +21541,7 @@ class TestAssemblyGuardrails:
             {"role": "assistant", "content": "b" * 40},
         ]
 
-        result = instance.compress(messages, current_tokens=90)
+        result = without_marks(instance.compress(messages, current_tokens=90))
 
         assert result == [messages[0], messages[-1]]
         assert instance.compression_count == 1
@@ -21577,7 +21578,7 @@ class TestAssemblyGuardrails:
             {"role": "assistant", "content": "b" * 40},
         ]
 
-        result = instance.compress(messages, current_tokens=100)
+        result = without_marks(instance.compress(messages, current_tokens=100))
 
         assert result == [messages[0], messages[-1]]
         assert lcm_engine_module.count_messages_tokens(result) < 70
@@ -21666,7 +21667,7 @@ class TestAssemblyGuardrails:
             {"role": "user", "content": "b" * 80},
         ]
 
-        result = instance.compress(messages, current_tokens=110)
+        result = without_marks(instance.compress(messages, current_tokens=110))
 
         assert result == [messages[0], messages[-1]]
         assert instance.get_status()["overflow_recovery_failed"]
@@ -22002,7 +22003,7 @@ class TestAssemblyToolPairGuardrail:
             {"role": "assistant", "content": visible_content},
         ]
 
-        result = instance.compress(messages)
+        result = without_marks(instance.compress(messages))
 
         assert {"role": "assistant", "content": blank_content} not in result
         assert {"role": "assistant", "content": thinking_content} not in result
@@ -22246,7 +22247,7 @@ class TestAssemblyToolPairGuardrail:
             {"role": "tool", "tool_call_id": "call_lookup", "content": "result"},
         ]
 
-        active_context = instance.compress(messages)
+        active_context = without_marks(instance.compress(messages))
 
         assert active_context[2] == {"role": "assistant", "content": "", "tool_calls": [tool_call]}
         assert active_context[3] == {"role": "tool", "tool_call_id": "call_lookup", "content": "result"}
@@ -22373,7 +22374,7 @@ class TestAssemblyToolPairGuardrail:
 
         first = LCMEngine(config=config)
         first.on_session_start(session_id, context_length=200000)
-        active_context = first.compress(messages)
+        active_context = without_marks(first.compress(messages))
         assert any("Older literal-json replay setup summary" in (msg.get("content") or "") for msg in active_context)
         assert active_context[-2:] == messages[-2:]
         assert first._store.get_session_count(session_id) == len(messages)

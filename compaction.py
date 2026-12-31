@@ -475,9 +475,10 @@ class CompactionMixin:
             # compaction that reports progress here and a provider prompt below the threshold.
             # After a compaction that left no room, report none: the next compaction would
             # follow within a few calls, and that limit is what ends such a loop.
-            self._last_compression_made_progress = (
-                self._last_compaction_left_room and result != messages
-            )
+            changed = result != messages
+            self._last_compression_made_progress = self._last_compaction_left_room and changed
+            if changed:
+                self._mark_kept_tail(messages, result)
             return result
         except BaseException as exc:
             self._last_compression_status = "error"
@@ -485,6 +486,22 @@ class CompactionMixin:
             if not isinstance(exc, Exception):  # a stop. After an error, the next try uses the answers.
                 self._stop_sweep_calls()
             raise
+
+    @staticmethod
+    def _mark_kept_tail(messages: List[Dict[str, Any]], result: List[Dict[str, Any]]) -> None:
+        """Mark the trailing messages that go back to Hermes unchanged.
+
+        Hermes stores every returned message as a new row. It counts these marks and retires that many of
+        the newest old rows, because the new ones replace them. Without the marks each compaction leaves the
+        old row beside its copy, and every later save of the chat reads all these pairs again while it holds
+        the database. The count is all that Hermes takes, so the first changed or missing message ends the
+        run: a mark beyond it would retire another message.
+        """
+        for original, kept in zip(reversed(messages), reversed(result)):
+            fields = {name for name in (*original, *kept) if not name.startswith("_")}
+            if any(original.get(name) != kept.get(name) for name in fields):
+                break
+            kept["_compaction_tail"] = True
 
     def _remember_compress_boundary(
         self,
