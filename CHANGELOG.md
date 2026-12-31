@@ -40,6 +40,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A reply that the chat has already shown stays visible after a compaction. The host stores the
+  reply of a turn that a background result started as hidden, and decides after the turn whether
+  it shows. LCM had copied the message before that decision and handed the old copy to the next
+  compaction, which stored the reply as hidden again.
 - A summary links all the messages that it was written from, also when the host saved one
   of them with a shorter text than it sent. The host adds a note for the model to a notice
   about a background result and saves the notice without it. After a compaction LCM took the
