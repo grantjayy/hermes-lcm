@@ -1082,7 +1082,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         }
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
-        # Hermes reads the first flag after compress(). It reads the second, which
+        # compress() sets the first flag. Hermes reads the second, which
         # record_completed_compaction() sets, just before update_from_response().
         self._last_compression_made_progress = False
         self._verify_compaction_cleared_threshold = False
@@ -1624,8 +1624,9 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
     ) -> None:
         """Let the next response confirm a compaction that Hermes or Codex completed.
 
-        Hermes calls this after it commits a result that reported progress, and after a
-        native Codex compaction. An auxiliary thread is left out: its usage does not reach
+        Older Hermes versions call this after they commit a result that reported progress.
+        For the others, on_session_start() does. Hermes also calls it after a native Codex
+        compaction. An auxiliary thread is left out: its usage does not reach
         the code that clears the check, so one compaction would confirm all later ones.
         """
         if not self._thread_context_stateless():
@@ -3275,6 +3276,10 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
             # The host has adopted compress()'s list; from here on a session
             # end flushes post-compaction context, never compress()'s input.
             self._compress_boundary_marker = None
+            # Some hosts read the progress flag from their own compressor only and never call
+            # record_completed_compaction(). They store the result before they send this start.
+            if self._last_compression_made_progress:
+                self.record_completed_compaction()
             # Older hosts send an end before the successful same-ID start.
             # Keep the existing cursor while validating/restoring only that
             # exact durable owner; ordinary bind_session can switch owners.
