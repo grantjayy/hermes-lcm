@@ -9,6 +9,8 @@ Based on the LCM paper by Ehrlich & Blackman (Voltropy PBC, Feb 2026).
 import json
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +29,33 @@ def _env_flag_enabled(name: str, default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@contextmanager
+def _profile_env_settings() -> Iterator[None]:
+    """Fill in the ``LCM_*`` lines of the profile's ``.env`` that the environment lacks.
+
+    Hermes starts a scheduled job of a served profile without them, and loads the plugins before
+    it reads that ``.env``. The engine would then keep the defaults for the whole job. The
+    environment still wins, and it is put back, because one gateway process loads this plugin
+    for several profiles.
+    """
+    try:
+        from hermes_cli.config import load_env
+    except ImportError:
+        yield
+        return
+    missing = {
+        key: value
+        for key, value in load_env().items()
+        if key.startswith("LCM_") and key not in os.environ
+    }
+    os.environ.update(missing)
+    try:
+        yield
+    finally:
+        for key in missing:
+            os.environ.pop(key, None)
 
 
 def _make_wrapped_handler(tool_name: str, engine):
@@ -391,18 +420,17 @@ def register(ctx):
         LCM_DOCTOR,
     )
 
-    config = LCMConfig.from_env()
-
     # Resolve hermes_home for profile-scoped storage
     hermes_home = ""
     try:
         from hermes_cli.config import get_hermes_home
         hermes_home = str(get_hermes_home())
     except Exception:
-        import os
         hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 
-    engine = LCMEngine(config=config, hermes_home=hermes_home)
+    # Opening the store decides whether the full search index check is due.
+    with _profile_env_settings():
+        engine = LCMEngine(config=LCMConfig.from_env(), hermes_home=hermes_home)
 
     # Register as the context engine (replaces ContextCompressor)
     ctx.register_context_engine(engine)
