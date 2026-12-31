@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import types
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -185,6 +187,19 @@ class _StubCtx:
         return lambda *args, **kwargs: None
 
 
+def _load_plugin(module_name: str) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        str(PLUGIN_DIR / "__init__.py"),
+        submodule_search_locations=[str(PLUGIN_DIR)],
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 @pytest.mark.parametrize("interval", ["-1", "0"], ids=["scan-disabled", "scan-due"])
 def test_register_returns_fast_under_held_writer(tmp_path, monkeypatch, interval):
     home = tmp_path / "hermes_home"
@@ -197,15 +212,7 @@ def test_register_returns_fast_under_held_writer(tmp_path, monkeypatch, interval
     monkeypatch.setenv(INTERVAL_ENV, interval)
 
     module_name = f"hermes_lcm_startup_lock_register_{'due' if interval == '0' else 'off'}"
-    spec = importlib.util.spec_from_file_location(
-        module_name,
-        str(PLUGIN_DIR / "__init__.py"),
-        submodule_search_locations=[str(PLUGIN_DIR)],
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    module = _load_plugin(module_name)
 
     ctx = _StubCtx()
     try:
@@ -221,6 +228,48 @@ def test_register_returns_fast_under_held_writer(tmp_path, monkeypatch, interval
     assert registered_after < REOPEN_LIMIT_S, (
         f"register() waited {registered_after:.2f} s on the held writer before registering the engine"
     )
+
+
+def test_register_uses_the_settings_that_only_the_profile_env_file_has(tmp_path, monkeypatch):
+    """Hermes loads the plugins of a scheduled job before it reads the profile's ``.env``."""
+    home = tmp_path / "hermes_home"
+    home.mkdir()
+    db_path = home / "lcm.db"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    monkeypatch.setenv(INTERVAL_ENV, "-1")
+    _bootstrap(db_path)
+    marker = ("fts_integrity_checked_at:messages_fts",)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE metadata SET value = '1000.0' WHERE key = ?", marker)
+    monkeypatch.delenv(INTERVAL_ENV)
+    monkeypatch.delenv("LCM_FRESH_TAIL_COUNT", raising=False)
+    monkeypatch.setenv("LCM_LEAF_CHUNK_TOKENS", "15000")
+
+    host_config = types.ModuleType("hermes_cli.config")
+    host_config.get_hermes_home = lambda: home
+    host_config.load_env = lambda: {
+        INTERVAL_ENV: "-1", "LCM_FRESH_TAIL_COUNT": "24", "LCM_LEAF_CHUNK_TOKENS": "9000", "OTHER_SETTING": "x",
+    }
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", host_config)
+    environment = dict(os.environ)
+
+    module_name = "hermes_lcm_profile_env_register"
+    module = _load_plugin(module_name)
+    ctx = _StubCtx()
+    try:
+        module.register(ctx)
+        assert dict(os.environ) == environment
+        assert ctx.engine._config.fresh_tail_count == 24
+        assert ctx.engine._config.leaf_chunk_tokens == 15000
+    finally:
+        if ctx.engine is not None:
+            ctx.engine.shutdown()
+        sys.modules[f"{module_name}.db_bootstrap"].join_background_integrity_scans(JOIN_GUARD_S)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT value FROM metadata WHERE key = ?", marker).fetchone() == ("1000.0",)
 
 
 def test_dispatch_claim_skips_when_writer_busy(tmp_path, monkeypatch):

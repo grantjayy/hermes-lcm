@@ -83,6 +83,7 @@
       "imported_api": [
         "hermes_cli.auth.PROVIDER_REGISTRY",
         "hermes_cli.config.get_hermes_home",
+        "hermes_cli.config.load_env",
         "hermes_cli.plugins.get_plugin_manager",
         "hermes_cli.runtime_provider._get_named_custom_provider"
       ]

@@ -40,6 +40,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A scheduled job uses the `LCM_*` settings of its profile. Hermes loads the plugins of such a
+  job before it reads the profile's `.env`, so LCM kept its defaults for the whole job. It also
+  started the full search index check where `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS=-1` turns it
+  off, and other chats could not save their messages while that check ran. LCM now takes the
+  settings that the environment lacks from that file while it loads.
 - A long turn keeps compacting on newer Hermes versions too. Hermes now reads the result of a
   compaction from its own compressor only, so every LCM compaction again counted toward
   `compression.max_attempts`. LCM now records the result itself when Hermes reports that it
