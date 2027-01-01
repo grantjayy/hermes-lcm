@@ -2407,7 +2407,18 @@ def quote_sql_identifier(identifier: str) -> str:
     return f'"{identifier}"'
 
 
-def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+def _fts_needs_rebuild_structural(
+    conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, startup: bool = False
+) -> bool:
+    """Report whether the index lacks a table or column, or its rows differ from the content.
+
+    ``startup`` compares the first and the last row on both sides, and counts only when
+    they differ. The count reads every row, so each start of a large store waited for
+    the disk, up to the plugin load limit of the host. The triggers keep the index in
+    step, and a start that finds one missing counts under the write lock. Rows that
+    differ only in the middle while every trigger is there are left to the integrity
+    check and the explicit repair, which always count.
+    """
     shadow_tables = get_fts_shadow_table_names(spec.table_name)
     existing_tables = get_existing_table_names(conn, [spec.table_name, *shadow_tables])
     if spec.table_name not in existing_tables:
@@ -2442,6 +2453,20 @@ def _fts_needs_rebuild_structural(conn: sqlite3.Connection, spec: ExternalConten
         # snapshot. With two statements, a row that another process commits in
         # between looks like a lagging index.
         docsize_table = f"{spec.table_name}_docsize"
+        if startup:
+            content = quote_sql_identifier(spec.content_table)
+            rowid = quote_sql_identifier(spec.content_rowid)
+            docsize = quote_sql_identifier(docsize_table)
+            # One subquery for each end: SQLite looks up a lone MIN or MAX in the
+            # B-tree, but reads the whole table for both in one SELECT.
+            content_first, content_last, fts_first, fts_last = conn.execute(
+                f"SELECT (SELECT MIN({rowid}) FROM {content}), "
+                f"(SELECT MAX({rowid}) FROM {content}), "
+                f"(SELECT MIN(id) FROM {docsize}), "
+                f"(SELECT MAX(id) FROM {docsize})"
+            ).fetchone()
+            if (content_first, content_last) == (fts_first, fts_last):
+                return False
         content_count, fts_count = conn.execute(
             f"SELECT (SELECT COUNT(*) FROM {quote_sql_identifier(spec.content_table)}), "
             f"(SELECT COUNT(*) FROM {quote_sql_identifier(docsize_table)})"
@@ -2821,7 +2846,7 @@ def _fts_needs_rebuild(
     now: float | None = None,
     throttle: bool = False,
 ) -> bool:
-    if _fts_needs_rebuild_structural(conn, spec):
+    if _fts_needs_rebuild_structural(conn, spec, startup=throttle):
         return True
     # Structurally sound: the FTS5 integrity-check is O(index size) and was the
     # dominant startup cost on large databases (issue #235). On the startup path
@@ -3027,7 +3052,7 @@ def repair_external_content_fts(
 ) -> dict[str, bool]:
     rebuilt = False
     degraded = False
-    fts_structure_needs_rebuild = _fts_needs_rebuild_structural(conn, spec)
+    fts_structure_needs_rebuild = _fts_needs_rebuild_structural(conn, spec, startup=throttle)
     deep_repair_needed = False
     if not fts_structure_needs_rebuild or not throttle:
         # Preserve the cheap startup path and its background integrity-scan

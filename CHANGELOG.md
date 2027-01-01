@@ -40,6 +40,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Opening a store takes the same time however many messages it holds. Each start counted every
+  message and every row of the search index, twice. With a few million messages on a busy disk,
+  that could outlast the time that Hermes gives a plugin to load, and the session then ran on
+  the built-in compressor. A start now compares the first and the last row of both, and counts
+  only when they differ or a trigger of the index is missing.
 - A scheduled job uses the `LCM_*` settings of its profile. Hermes loads the plugins of such a
   job before it reads the profile's `.env`, so LCM kept its defaults for the whole job. It also
   started the full search index check where `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS=-1` turns it
