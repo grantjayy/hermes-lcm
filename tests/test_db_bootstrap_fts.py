@@ -78,9 +78,9 @@ def _spawn_message_store_worker(db_path, start_barrier, repair_barrier, queue, w
         original_structural_check = worker_db_bootstrap._fts_needs_rebuild_structural
         synchronized = False
 
-        def synchronized_structural_check(conn, spec):
+        def synchronized_structural_check(conn, spec, **kwargs):
             nonlocal synchronized
-            result = original_structural_check(conn, spec)
+            result = original_structural_check(conn, spec, **kwargs)
             if result and not synchronized:
                 synchronized = True
                 repair_barrier.wait(timeout=30)
@@ -425,7 +425,7 @@ def test_startup_ignores_rows_that_another_process_commits_during_the_check(
 
     class ConnectionWithConcurrentWriter(sqlite3.Connection):
         def execute(self, sql, *args):
-            if "docsize" in sql and "COUNT(*)" in sql and not self.in_transaction:
+            if "docsize" in sql and "MAX(id)" in sql and not self.in_transaction:
                 other.execute(
                     "INSERT INTO messages(session_id, role, content, timestamp) "
                     "VALUES('other', 'user', 'concurrent row', 1)"
@@ -462,8 +462,8 @@ def test_startup_rechecks_under_the_write_lock_without_a_deep_check(
     real = db_bootstrap._fts_needs_rebuild_structural
     seen_by_startup = iter([False, True])
 
-    def transient_mismatch(conn_arg, spec_arg):
-        return next(seen_by_startup, None) or real(conn_arg, spec_arg)
+    def transient_mismatch(conn_arg, spec_arg, **kwargs):
+        return next(seen_by_startup, None) or real(conn_arg, spec_arg, **kwargs)
 
     monkeypatch.setattr(db_bootstrap, "_fts_needs_rebuild_structural", transient_mismatch)
 
@@ -510,6 +510,65 @@ def test_external_content_desync_detected_via_docsize(tmp_path):
     conn.execute("INSERT INTO messages(content) VALUES ('untracked row')")
     assert db_bootstrap._fts_needs_rebuild_structural(conn, spec) is True
     conn.close()
+
+
+def test_startup_reads_no_whole_table(tmp_path, monkeypatch):
+    """Every start opens the store, so a healthy index must not cost a read of all rows."""
+    from hermes_lcm.store import MessageStore, build_message_fts_spec
+
+    monkeypatch.setenv(INTERVAL_ENV, "-1")
+    db_path = str(tmp_path / "healthy.db")
+    store = MessageStore(db_path)
+    try:
+        store.append("session", {"role": "user", "content": "indexed"})
+    finally:
+        store.close()
+
+    conn = sqlite3.connect(db_path)
+    statements = []
+    try:
+        conn.set_trace_callback(statements.append)
+        ensure_external_content_fts(conn, build_message_fts_spec())
+        conn.set_trace_callback(None)
+        plan = [
+            step[3]
+            for statement in statements
+            if statement.startswith("SELECT")
+            for step in conn.execute(f"EXPLAIN QUERY PLAN {statement}")
+        ]
+    finally:
+        conn.close()
+
+    assert "SEARCH messages" in plan
+    assert [step for step in plan if step.startswith("SCAN messages")] == []
+
+
+def test_startup_finds_a_gap_in_the_middle_after_a_trigger_was_lost(tmp_path, monkeypatch):
+    """Both ends match here, so only the missing trigger tells startup to count."""
+    from hermes_lcm.store import MessageStore
+
+    monkeypatch.setenv(INTERVAL_ENV, "-1")
+    db_path = str(tmp_path / "middle-gap.db")
+    MessageStore(db_path).close()
+    insert = (
+        "INSERT INTO messages(store_id, session_id, role, content, timestamp) "
+        "VALUES(?, 'session', 'user', ?, 1)"
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(insert, (1, "first"))
+        conn.execute(insert, (3, "last"))
+        conn.execute("DROP TRIGGER msg_fts_insert")
+        conn.execute(insert, (2, "middletoken"))
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = MessageStore(db_path)
+    try:
+        assert [match["store_id"] for match in store.search("middletoken")] == [2]
+    finally:
+        store.close()
 
 
 def test_explicit_repair_fixes_same_count_corruption_despite_fresh_marker(tmp_path, monkeypatch):
