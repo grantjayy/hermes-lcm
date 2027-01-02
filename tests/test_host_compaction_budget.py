@@ -200,6 +200,22 @@ def test_auxiliary_compaction_leaves_no_open_reset(host, monkeypatch):
     assert host.attempts == 1
 
 
+def test_subagent_cannot_use_the_credit_of_the_main_compaction(host, monkeypatch):
+    """The credit stays open while the main chat runs its tools, and a subagent is one."""
+    host.compact()
+    host.respond(MARGINAL)
+    host.compact()
+    host.respond(ROOMY)
+    subagent = _Host(host.engine, host.reads_engine_progress)
+    with monkeypatch.context() as patch:
+        patch.setattr(host.engine, "_thread_context_stateless", lambda: True)
+        patch.setattr(host.engine, "_thread_context_session_id", lambda: "")
+        for expected in range(1, 11):
+            subagent.compact()
+            subagent.respond(MARGINAL)
+            assert subagent.attempts == expected
+
+
 def test_native_codex_compaction_in_a_subagent_leaves_no_open_reset(host, monkeypatch):
     monkeypatch.setattr(host.engine, "_thread_context_stateless", lambda: True)
     monkeypatch.setattr(host.engine, "_thread_context_session_id", lambda: "")

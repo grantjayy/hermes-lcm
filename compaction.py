@@ -463,6 +463,9 @@ class CompactionMixin:
         """Run compaction and leave a terminal public status on every failure."""
         self._last_compression_made_progress = False
         self._compaction_without_credit = False
+        # The credit of an earlier compaction can still be open while tools run. A subagent
+        # that shares this engine would use it for each of its own compactions.
+        self._verify_compaction_cleared_threshold = False
         try:
             self._compress_boundary_marker = None
             result = self._compress_impl(
