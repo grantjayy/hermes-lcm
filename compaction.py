@@ -462,6 +462,10 @@ class CompactionMixin:
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
         self._last_compression_made_progress = False
+        self._compaction_without_credit = False
+        # The credit of an earlier compaction can still be open while tools run. A subagent
+        # that shares this engine would use it for each of its own compactions.
+        self._verify_compaction_cleared_threshold = False
         try:
             self._compress_boundary_marker = None
             result = self._compress_impl(
@@ -474,10 +478,11 @@ class CompactionMixin:
             # Hermes limits the compactions of one turn. It resets that count only after a
             # compaction that reports progress here and a provider prompt below the threshold.
             # After a compaction that left no room, report none: the next compaction would
-            # follow within a few calls, and that limit is what ends such a loop.
-            self._last_compression_made_progress = (
-                self._last_compaction_left_room and result != messages
-            )
+            # follow within a few calls, and that limit is what ends such a loop. If this one
+            # does leave room, update_from_response() gives the credit that is held back here.
+            changed = result != messages
+            self._last_compression_made_progress = changed and self._last_compaction_left_room
+            self._compaction_without_credit = changed and not self._last_compaction_left_room
             return result
         except BaseException as exc:
             self._last_compression_status = "error"
