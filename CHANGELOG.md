@@ -40,6 +40,10 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- Loading a chat again does not store it a second time when its first message says the same as
+  the last stored one. That is common in a chat that mostly answers "nothing to report". LCM
+  took that one message for the end of the stored chat and everything after it for new. Now it
+  checks the rest of the list against the store too.
 - A compaction that frees room resets the host's per-turn limit (`compression.max_attempts`) by
   itself, one response later. Until now it got that credit only through the next compaction. So
   when weak compactions had used up the limit, a good last one did not help: the host allowed no

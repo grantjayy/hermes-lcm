@@ -1530,15 +1530,15 @@ class ReconcileMixin:
                 if scaffold_only_prefix
                 else "replayed durable tail"
             )
-            if scaffold_only_prefix:
-                # A scaffold-only prefix (e.g. a "[Recent Summary ...]" block
-                # from a compacted session) proves nothing about the rest of
-                # the batch: after a rebind the remainder is usually the whole
+            if cursor < len(messages):
+                # A short overlap proves nothing about the rest of the batch.
+                # It can be a "[Recent Summary ...]" block from a compacted
+                # session, or a first message that says the same as the last
+                # stored one. After a rebind the remainder is usually the whole
                 # durable fresh tail again.  When the remainder is replay-sized,
                 # filter it with the same multiset difference as the ambiguous
-                # path instead of persisting it wholesale.  The prefix holds no
-                # effective identities, so counting over the full list is the
-                # full-replay case.
+                # path instead of persisting it wholesale.  Counting over the
+                # full list is the full-replay case.
                 remainder_effective = len(self._effective_replay_identities(messages[cursor:]))
                 remainder_replay_sized = remainder_effective >= _MULTISET_REPLAY_MIN_MESSAGES or (
                     remainder_effective >= _MULTISET_REPLAY_SHORT_MIN_MESSAGES
@@ -1551,7 +1551,7 @@ class ReconcileMixin:
                     if not new_indices:
                         self._record_ingest_reconciliation(
                             action="advanced cursor",
-                            reason="skipped scaffold-only prefix; persisted multiset delta",
+                            reason=f"{reason}; persisted multiset delta",
                             cursor=len(messages),
                             incoming=len(messages),
                             session_count=session_count,
@@ -1564,7 +1564,7 @@ class ReconcileMixin:
                     self._reconcile_multiset_persist_indices = new_indices
                     self._record_ingest_reconciliation(
                         action="persisted delta",
-                        reason="skipped scaffold-only prefix; persisted multiset delta",
+                        reason=f"{reason}; persisted multiset delta",
                         cursor=0,
                         incoming=len(messages),
                         session_count=session_count,

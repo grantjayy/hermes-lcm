@@ -223,6 +223,31 @@ def test_a_redacted_notice_matches_its_stored_row(engine):
     assert len(_stored(engine)) == 10
 
 
+def _silent(messages):
+    """Every answer has the same words, as in a chat that mostly has nothing to report."""
+    return [{**message, "content": "[SILENT]"} if message["role"] == "assistant" else message for message in messages]
+
+
+def test_a_reload_is_not_stored_again_when_the_first_answer_repeats_the_last(engine):
+    """The host lists a message that arrived during a reply at its time of arrival. The store holds it after the reply.
+
+    So the list as a whole is no copy of the stored tail. Its first answer alone looks like one.
+    """
+    history = _silent(_history(range(12)))[1:]
+    arrived_during_a_reply = history.pop(11)
+    engine._ingest_messages(history[:-2])
+    engine._ingest_messages([*history[:-2], arrived_during_a_reply, *history[-2:]])
+    stored = [row["content"] for row in _stored(engine)]
+    assert len(stored) == 23 and stored[0] == stored[-1]
+
+    reloaded = [*history[:11], arrived_during_a_reply, *history[11:]]
+    kept = {"role": "user", "content": "[Current user objective preserved from compacted history]\nFix the report."}
+    engine.on_session_start(SESSION_ID, platform="cli")
+    engine._ingest_messages([kept, *reloaded, *_turn(12)])
+
+    assert [row["content"] for row in _stored(engine)] == [*stored, *(message["content"] for message in _turn(12))]
+
+
 def test_a_leaf_without_stored_rows_leaves_the_frontier(engine, monkeypatch):
     engine._ingest_messages(_history(range(2)))
     frontier = _stored(engine)[-1]["store_id"]
