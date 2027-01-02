@@ -106,6 +106,37 @@ def test_limit_resets_again_after_a_compaction_with_room(host):
     assert host.attempts == 0
 
 
+def test_compaction_with_room_resets_a_used_up_limit(host):
+    """At the limit no later compaction comes that could give the credit."""
+    host.compact()
+    host.respond(MARGINAL)
+    for _ in range(9):
+        host.compact()
+        host.respond(MARGINAL)
+    host.compact()
+    assert host.attempts == 10
+    host.respond(ROOMY)
+    assert host.attempts == 10
+    host.respond(ROOMY + 100)
+    assert host.attempts == 0
+
+
+def test_failed_compaction_gets_no_credit_for_a_small_prompt(host, monkeypatch):
+    host.compact()
+    host.respond(MARGINAL)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("summary failed")
+
+    monkeypatch.setattr(host.engine, "_compress_impl", fail)
+    with pytest.raises(RuntimeError, match="summary failed"):
+        host.compact()
+    host.commit()
+    host.respond(ROOMY)
+    host.respond(ROOMY)
+    assert host.attempts == 1
+
+
 @pytest.mark.parametrize("first_prompt", [0, THRESHOLD, THRESHOLD + 2_000])
 def test_only_the_first_response_after_a_compaction_can_reset_the_limit(host, first_prompt):
     host.compact()

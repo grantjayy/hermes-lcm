@@ -40,6 +40,11 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
 
 ### Fixed
 
+- A compaction that frees room resets the host's per-turn limit (`compression.max_attempts`) by
+  itself, one response later. Until now it got that credit only through the next compaction. So
+  when weak compactions had used up the limit, a good last one did not help: the host allowed no
+  further one, and the turn grew until the provider refused the prompt. Compactions that leave
+  less than 10% of the threshold free still count.
 - Opening a store takes the same time however many messages it holds. Each start counted every
   message and every row of the search index, twice. With a few million messages on a busy disk,
   that could outlast the time that Hermes gives a plugin to load, and the session then ran on

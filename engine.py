@@ -1087,6 +1087,7 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
         self._last_compression_made_progress = False
         self._verify_compaction_cleared_threshold = False
         self._last_compaction_left_room = True
+        self._compaction_without_credit = False
         # Ingest-failure tracking. The core promise is that nothing is ever
         # lost, but a swallowed persistence error (disk full, DB locked,
         # corruption) silently breaks it: the turn continues while messages
@@ -1700,6 +1701,12 @@ class LCMEngine(CompactionMixin, PrepareAheadMixin, ResetStateMixin, ReconcileMi
             self._last_compaction_left_room = self.last_prompt_tokens <= self.threshold_tokens * (
                 1 - _MIN_COMPACTION_ROOM_FRACTION
             )
+            # Hermes read the check before it passed this prompt on, so the credit for the room
+            # in it takes effect with the next response. Waiting for the next compaction would
+            # be too late at the limit: Hermes allows none there.
+            if self._last_compaction_left_room and self._compaction_without_credit:
+                self._verify_compaction_cleared_threshold = True
+            self._compaction_without_credit = False
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
 
