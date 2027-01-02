@@ -48,6 +48,9 @@ This repo also publishes GitHub Releases. This file is the repo-root release sur
   LCM had already moved its position past messages that were still in the chat. The next
   compactions then linked later messages with the same words, or none, and moved the position
   further ahead. A compaction now starts at the first message that is still in the chat.
+- A message that quotes a summary is stored when a chat is loaded again. LCM took its text for
+  one of its own summaries, wherever it stood. Now only what stands in front of the chat counts
+  as one.
 - A compaction that frees room resets the host's per-turn limit (`compression.max_attempts`) by
   itself, one response later. Until now it got that credit only through the next compaction. So
   when weak compactions had used up the limit, a good last one did not help: the host allowed no

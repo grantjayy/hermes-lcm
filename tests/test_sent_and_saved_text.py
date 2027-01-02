@@ -248,6 +248,32 @@ def test_a_reload_is_not_stored_again_when_the_first_answer_repeats_the_last(eng
     assert [row["content"] for row in _stored(engine)] == [*stored, *(message["content"] for message in _turn(12))]
 
 
+@pytest.mark.parametrize("first_answer_repeats_the_last", [True, False])
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_a_new_message_that_quotes_a_summary_is_stored_after_a_reload(engine, role, first_answer_repeats_the_last):
+    """Only what stands in front of the chat is a summary of LCM."""
+    quote = "It says:\n[Recent Summary (d0, node 1)]\nAll done.\n[Expand for details: x]\n\nKeep ticket 42 open."
+    history = _silent(_history(range(12)))[1:]
+    engine._ingest_messages(history)
+    shown = history[-1:] if first_answer_repeats_the_last else history
+    fresh = [*_turn(12), *_turn(13), *_turn(14)]
+    if role == "user":
+        fresh[0]["content"] = quote
+    else:
+        call = {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        fresh[1:1] = [
+            {"role": "assistant", "content": "", "tool_calls": [call], "timestamp": fresh[0]["timestamp"] + 1},
+            {"role": "tool", "content": quote, "tool_call_id": "call_1", "timestamp": fresh[0]["timestamp"] + 2},
+        ]
+
+    kept = {"role": "user", "content": "[Current user objective preserved from compacted history]\nFix the report."}
+    for _ in range(2):
+        engine.on_session_start(SESSION_ID, platform="cli")
+        engine._ingest_messages([kept, *shown, *fresh])
+
+    assert [row["content"] for row in _stored(engine)] == [message["content"] for message in [*history, *fresh]]
+
+
 def test_a_frontier_past_the_first_message_of_the_chat_is_put_back(engine):
     """A wrong match can leave it there. Every later match would then start too far, too."""
     history = _silent(_history(range(20)))

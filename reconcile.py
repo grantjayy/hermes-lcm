@@ -589,10 +589,9 @@ class ReconcileMixin:
         is_unrecoverable_marker: list[bool] = []
         is_inline_generation_marker: list[bool] = []
         is_preserved_objective: list[bool] = []
-        for msg in messages:
+        for msg, scaffold in zip(messages, self._scaffold_in_front_of_the_chat(messages)):
             identity = self._message_replay_identity(msg)
             identities.append(identity)
-            scaffold = self._is_replayed_context_scaffold_message(msg)
             is_scaffold.append(scaffold)
             is_visible.append(not scaffold and not self._matches_ignore_message_patterns(msg))
             pattern_text = text_content_for_pattern_matching(msg.get("content")) or ""
@@ -914,6 +913,19 @@ class ReconcileMixin:
         if persisted is not None:
             self._last_ingest_reconciliation["persisted"] = persisted
 
+    def _scaffold_in_front_of_the_chat(self, messages: List[Dict[str, Any]]) -> list[bool]:
+        """For each message, whether it is scaffold of a compaction and not a part of the chat.
+
+        A compaction puts its summaries in front of the chat. What looks like one
+        behind the first chat message is a message that quotes a summary.
+        """
+        flags: list[bool] = []
+        in_front = True
+        for msg in messages:
+            flags.append(in_front and self._is_replayed_context_scaffold_message(msg))
+            in_front = in_front and (flags[-1] or msg.get("role") == "system")
+        return flags
+
     def _effective_replay_identities(
         self,
         messages: List[Dict[str, Any]],
@@ -1197,11 +1209,9 @@ class ReconcileMixin:
         incoming_call_id_uses: dict[str, int] = {}
         incoming_tool_id_uses: dict[str, int] = {}
         alias_owner: dict[str, int] = {}
+        scaffold_flags = self._scaffold_in_front_of_the_chat(messages)
         for idx, msg in enumerate(messages):
-            if (
-                self._is_replayed_context_scaffold_message(msg)
-                or self._matches_ignore_message_patterns(msg)
-            ):
+            if scaffold_flags[idx] or self._matches_ignore_message_patterns(msg):
                 # These are never persisted by _ingest_messages, so they can
                 # neither be a delta nor proof that something is stored.
                 skipped.add(idx)
