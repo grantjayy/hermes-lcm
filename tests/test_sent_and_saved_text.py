@@ -223,13 +223,79 @@ def test_a_redacted_notice_matches_its_stored_row(engine):
     assert len(_stored(engine)) == 10
 
 
+def _silent(messages):
+    """Every answer has the same words, as in a chat that mostly has nothing to report."""
+    return [{**message, "content": "[SILENT]"} if message["role"] == "assistant" else message for message in messages]
+
+
+def test_a_reload_is_not_stored_again_when_the_first_answer_repeats_the_last(engine):
+    """The host lists a message that arrived during a reply at its time of arrival. The store holds it after the reply.
+
+    So the list as a whole is no copy of the stored tail. Its first answer alone looks like one.
+    """
+    history = _silent(_history(range(12)))[1:]
+    arrived_during_a_reply = history.pop(11)
+    engine._ingest_messages(history[:-2])
+    engine._ingest_messages([*history[:-2], arrived_during_a_reply, *history[-2:]])
+    stored = [row["content"] for row in _stored(engine)]
+    assert len(stored) == 23 and stored[0] == stored[-1]
+
+    reloaded = [*history[:11], arrived_during_a_reply, *history[11:]]
+    kept = {"role": "user", "content": "[Current user objective preserved from compacted history]\nFix the report."}
+    engine.on_session_start(SESSION_ID, platform="cli")
+    engine._ingest_messages([kept, *reloaded, *_turn(12)])
+
+    assert [row["content"] for row in _stored(engine)] == [*stored, *(message["content"] for message in _turn(12))]
+
+
+@pytest.mark.parametrize("first_answer_repeats_the_last", [True, False])
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_a_new_message_that_quotes_a_summary_is_stored_after_a_reload(engine, role, first_answer_repeats_the_last):
+    """Only what stands in front of the chat is a summary of LCM."""
+    quote = "It says:\n[Recent Summary (d0, node 1)]\nAll done.\n[Expand for details: x]\n\nKeep ticket 42 open."
+    history = _silent(_history(range(12)))[1:]
+    engine._ingest_messages(history)
+    shown = history[-1:] if first_answer_repeats_the_last else history
+    fresh = [*_turn(12), *_turn(13), *_turn(14)]
+    if role == "user":
+        fresh[0]["content"] = quote
+    else:
+        call = {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        fresh[1:1] = [
+            {"role": "assistant", "content": "", "tool_calls": [call], "timestamp": fresh[0]["timestamp"] + 1},
+            {"role": "tool", "content": quote, "tool_call_id": "call_1", "timestamp": fresh[0]["timestamp"] + 2},
+        ]
+
+    kept = {"role": "user", "content": "[Current user objective preserved from compacted history]\nFix the report."}
+    for _ in range(2):
+        engine.on_session_start(SESSION_ID, platform="cli")
+        engine._ingest_messages([kept, *shown, *fresh])
+
+    assert [row["content"] for row in _stored(engine)] == [message["content"] for message in [*history, *fresh]]
+
+
+def test_a_frontier_past_the_first_message_of_the_chat_is_put_back(engine):
+    """A wrong match can leave it there. Every later match would then start too far, too."""
+    history = _silent(_history(range(20)))
+    engine._ingest_messages(history)
+    rows = [row["store_id"] for row in _stored(engine)]
+    engine._last_compacted_store_id = rows[9]
+
+    engine.compress(history)
+
+    linked = _leaf_sources(engine)
+    assert len(linked) > 10
+    assert linked == rows[:len(linked)]
+    assert engine._last_compacted_store_id == linked[-1]
+
+
 def test_a_leaf_without_stored_rows_leaves_the_frontier(engine, monkeypatch):
     engine._ingest_messages(_history(range(2)))
     frontier = _stored(engine)[-1]["store_id"]
     engine._last_compacted_store_id = frontier
     monkeypatch.setattr(engine, "_get_store_id_map_for_messages", lambda messages: {})
 
-    engine.compress(_history(range(20)))
+    engine.compress(_history(range(2, 20)))
 
     assert engine._dag.get_session_nodes(SESSION_ID)
     assert engine._last_compacted_store_id == frontier

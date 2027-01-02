@@ -589,10 +589,9 @@ class ReconcileMixin:
         is_unrecoverable_marker: list[bool] = []
         is_inline_generation_marker: list[bool] = []
         is_preserved_objective: list[bool] = []
-        for msg in messages:
+        for msg, scaffold in zip(messages, self._scaffold_in_front_of_the_chat(messages)):
             identity = self._message_replay_identity(msg)
             identities.append(identity)
-            scaffold = self._is_replayed_context_scaffold_message(msg)
             is_scaffold.append(scaffold)
             is_visible.append(not scaffold and not self._matches_ignore_message_patterns(msg))
             pattern_text = text_content_for_pattern_matching(msg.get("content")) or ""
@@ -914,6 +913,19 @@ class ReconcileMixin:
         if persisted is not None:
             self._last_ingest_reconciliation["persisted"] = persisted
 
+    def _scaffold_in_front_of_the_chat(self, messages: List[Dict[str, Any]]) -> list[bool]:
+        """For each message, whether it is scaffold of a compaction and not a part of the chat.
+
+        A compaction puts its summaries in front of the chat. What looks like one
+        behind the first chat message is a message that quotes a summary.
+        """
+        flags: list[bool] = []
+        in_front = True
+        for msg in messages:
+            flags.append(in_front and self._is_replayed_context_scaffold_message(msg))
+            in_front = in_front and (flags[-1] or msg.get("role") == "system")
+        return flags
+
     def _effective_replay_identities(
         self,
         messages: List[Dict[str, Any]],
@@ -1197,11 +1209,9 @@ class ReconcileMixin:
         incoming_call_id_uses: dict[str, int] = {}
         incoming_tool_id_uses: dict[str, int] = {}
         alias_owner: dict[str, int] = {}
+        scaffold_flags = self._scaffold_in_front_of_the_chat(messages)
         for idx, msg in enumerate(messages):
-            if (
-                self._is_replayed_context_scaffold_message(msg)
-                or self._matches_ignore_message_patterns(msg)
-            ):
+            if scaffold_flags[idx] or self._matches_ignore_message_patterns(msg):
                 # These are never persisted by _ingest_messages, so they can
                 # neither be a delta nor proof that something is stored.
                 skipped.add(idx)
@@ -1530,15 +1540,15 @@ class ReconcileMixin:
                 if scaffold_only_prefix
                 else "replayed durable tail"
             )
-            if scaffold_only_prefix:
-                # A scaffold-only prefix (e.g. a "[Recent Summary ...]" block
-                # from a compacted session) proves nothing about the rest of
-                # the batch: after a rebind the remainder is usually the whole
+            if cursor < len(messages):
+                # A short overlap proves nothing about the rest of the batch.
+                # It can be a "[Recent Summary ...]" block from a compacted
+                # session, or a first message that says the same as the last
+                # stored one. After a rebind the remainder is usually the whole
                 # durable fresh tail again.  When the remainder is replay-sized,
                 # filter it with the same multiset difference as the ambiguous
-                # path instead of persisting it wholesale.  The prefix holds no
-                # effective identities, so counting over the full list is the
-                # full-replay case.
+                # path instead of persisting it wholesale.  Counting over the
+                # full list is the full-replay case.
                 remainder_effective = len(self._effective_replay_identities(messages[cursor:]))
                 remainder_replay_sized = remainder_effective >= _MULTISET_REPLAY_MIN_MESSAGES or (
                     remainder_effective >= _MULTISET_REPLAY_SHORT_MIN_MESSAGES
@@ -1551,7 +1561,7 @@ class ReconcileMixin:
                     if not new_indices:
                         self._record_ingest_reconciliation(
                             action="advanced cursor",
-                            reason="skipped scaffold-only prefix; persisted multiset delta",
+                            reason=f"{reason}; persisted multiset delta",
                             cursor=len(messages),
                             incoming=len(messages),
                             session_count=session_count,
@@ -1564,7 +1574,7 @@ class ReconcileMixin:
                     self._reconcile_multiset_persist_indices = new_indices
                     self._record_ingest_reconciliation(
                         action="persisted delta",
-                        reason="skipped scaffold-only prefix; persisted multiset delta",
+                        reason=f"{reason}; persisted multiset delta",
                         cursor=0,
                         incoming=len(messages),
                         session_count=session_count,
@@ -1710,6 +1720,23 @@ class ReconcileMixin:
             self._stable_tool_calls_identity(msg.get("tool_calls")),
             str(msg.get("tool_call_id") or ""),
         )
+
+    def _store_id_before(self, messages: List[Dict[str, Any]]) -> int:
+        """The frontier, or the place just before the first of ``messages`` when the frontier is already past it.
+
+        A wrong match can put the frontier past messages that are still in the chat. A search from there cannot
+        find them, takes later rows with the same words instead, and puts the next frontier too far as well.
+        """
+        for msg in messages:
+            observed_at = _normalize_observed_at(msg.get("timestamp"))
+            if observed_at is None or self._is_replayed_context_scaffold_message(msg):
+                continue
+            own = self._store.get_first_store_id_observed_at(
+                self._session_id, str(msg.get("role") or ""), observed_at, str(msg.get("tool_call_id") or "")
+            )
+            if own is not None:
+                return min(self._last_compacted_store_id, own - 1)
+        return self._last_compacted_store_id
 
     @_matching_sent_text
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
