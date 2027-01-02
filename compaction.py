@@ -698,6 +698,7 @@ class CompactionMixin:
         preexisting_dependent_reply_records = self._load_generated_ignored_dependent_reply_records()
 
         shown_summary_ids = self._summaries_shown_in(working_messages)
+        self._last_compacted_store_id = self._store_id_before(working_messages)
         while leaf_passes < max_leaf_passes:
             if threshold_full_sweep_active and time.monotonic() >= sweep_deadline:
                 sweep_stop_reason = "time_budget_exhausted"

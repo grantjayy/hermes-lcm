@@ -248,13 +248,28 @@ def test_a_reload_is_not_stored_again_when_the_first_answer_repeats_the_last(eng
     assert [row["content"] for row in _stored(engine)] == [*stored, *(message["content"] for message in _turn(12))]
 
 
+def test_a_frontier_past_the_first_message_of_the_chat_is_put_back(engine):
+    """A wrong match can leave it there. Every later match would then start too far, too."""
+    history = _silent(_history(range(20)))
+    engine._ingest_messages(history)
+    rows = [row["store_id"] for row in _stored(engine)]
+    engine._last_compacted_store_id = rows[9]
+
+    engine.compress(history)
+
+    linked = _leaf_sources(engine)
+    assert len(linked) > 10
+    assert linked == rows[:len(linked)]
+    assert engine._last_compacted_store_id == linked[-1]
+
+
 def test_a_leaf_without_stored_rows_leaves_the_frontier(engine, monkeypatch):
     engine._ingest_messages(_history(range(2)))
     frontier = _stored(engine)[-1]["store_id"]
     engine._last_compacted_store_id = frontier
     monkeypatch.setattr(engine, "_get_store_id_map_for_messages", lambda messages: {})
 
-    engine.compress(_history(range(20)))
+    engine.compress(_history(range(2, 20)))
 
     assert engine._dag.get_session_nodes(SESSION_ID)
     assert engine._last_compacted_store_id == frontier

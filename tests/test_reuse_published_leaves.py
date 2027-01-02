@@ -340,8 +340,8 @@ def test_a_compaction_that_the_host_discarded_is_not_written_again(new_engine, s
 
 
 def test_leaf_that_lists_no_rows_is_reused(new_engine, summaries):
-    """A leaf lists none when the host had put back all the messages that it was written from."""
-    held = with_host_times(history(8))
+    """A leaf lists none when none of its messages had a host time and the host had put them all back."""
+    held = history(8)
     engine = new_engine(threshold=100_000, leaf_chunk_tokens=100_000)
     result = engine.compress(list(held), current_tokens=100_001)
     engine._dag.add_node(SummaryNode(

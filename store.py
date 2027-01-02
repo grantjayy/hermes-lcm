@@ -1181,6 +1181,22 @@ class MessageStore:
             "stats_after": stats_after,
         }
 
+    def get_first_store_id_observed_at(
+        self, session_id: str, role: str, observed_at: float, tool_call_id: str = ""
+    ) -> int | None:
+        """The first stored row of the session with this role, host time and tool call."""
+        # A message is stored after the host received it, so the search starts at its
+        # host time. The minute allows for a host clock that runs ahead. The order
+        # follows the index, so the search ends at the first match and does not read
+        # the rest of the session.
+        row = self._conn.execute(
+            "SELECT store_id FROM messages WHERE session_id = ? AND timestamp >= ?"
+            " AND role = ? AND observed_at = ? AND COALESCE(tool_call_id, '') = ?"
+            " ORDER BY timestamp, store_id LIMIT 1",
+            (session_id, observed_at - 60, role, observed_at, tool_call_id),
+        ).fetchone()
+        return int(row[0]) if row else None
+
     def get_time_bounds(self, store_ids: List[int]) -> tuple[float | None, float | None]:
         if not store_ids:
             return None, None

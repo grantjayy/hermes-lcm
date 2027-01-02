@@ -1711,6 +1711,23 @@ class ReconcileMixin:
             str(msg.get("tool_call_id") or ""),
         )
 
+    def _store_id_before(self, messages: List[Dict[str, Any]]) -> int:
+        """The frontier, or the place just before the first of ``messages`` when the frontier is already past it.
+
+        A wrong match can put the frontier past messages that are still in the chat. A search from there cannot
+        find them, takes later rows with the same words instead, and puts the next frontier too far as well.
+        """
+        for msg in messages:
+            observed_at = _normalize_observed_at(msg.get("timestamp"))
+            if observed_at is None or self._is_replayed_context_scaffold_message(msg):
+                continue
+            own = self._store.get_first_store_id_observed_at(
+                self._session_id, str(msg.get("role") or ""), observed_at, str(msg.get("tool_call_id") or "")
+            )
+            if own is not None:
+                return min(self._last_compacted_store_id, own - 1)
+        return self._last_compacted_store_id
+
     @_matching_sent_text
     def _get_store_id_map_for_messages(self, messages: List[Dict[str, Any]]) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
